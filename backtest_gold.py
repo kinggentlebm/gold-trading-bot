@@ -1,9 +1,9 @@
 import requests
+import json
 
 STARTING_CAPITAL = 10.0  
 FEE_RATE = 0.00055       
 
-# Widened Params
 L2_DROP = 0.010          
 L3_DROP = 0.020          
 TP_PCT  = 0.030          
@@ -11,16 +11,28 @@ SL_PCT  = 0.020
 
 def fetch_bybit_candles(limit=1000, timeframe="240"):
     print(f"\nFetching {limit} candles of XAUUSDT from Bybit ({timeframe})...")
-    url = "https://api.bybit.com/v5/market/kline"
-    headers = {"User-Agent": "Mozilla/5.0"}
+    # We use api.bytick.com (Bybit's backup domain for cloud servers)
+    url = "https://api.bytick.com/v5/market/kline"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "application/json"
+    }
     params = {"category": "linear", "symbol": "XAUUSDT", "interval": timeframe, "limit": limit}
     
     try:
         resp = requests.get(url, params=params, headers=headers, timeout=15)
-        data = resp.json()
-        if data.get("retCode") != 0:
-            print("Bybit Error:", data.get('retMsg'))
+        
+        # If it fails, print the raw HTML/text so we can see why
+        try:
+            data = resp.json()
+        except json.JSONDecodeError:
+            print(f"BYBIT BLOCKED US. Raw response: {resp.text[:200]}...")
             return []
+            
+        if data.get("retCode") != 0:
+            print("Bybit API Error:", data.get('retMsg'))
+            return []
+            
         raw = data["result"]["list"]
         candles = []
         for row in reversed(raw):

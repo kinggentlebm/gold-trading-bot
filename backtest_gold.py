@@ -1,44 +1,31 @@
 import requests
-import json
 
 STARTING_CAPITAL = 10.0  
-FEE_RATE = 0.00055       
+FEE_RATE = 0.002         # Gate.io spot fee
 
 L2_DROP = 0.010          
 L3_DROP = 0.020          
 TP_PCT  = 0.030          
 SL_PCT  = 0.020          
 
-def fetch_bybit_candles(limit=1000, timeframe="240"):
-    print(f"\nFetching {limit} candles of XAUUSDT from Bybit ({timeframe})...")
-    # We use api.bytick.com (Bybit's backup domain for cloud servers)
-    url = "https://api.bytick.com/v5/market/kline"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "application/json"
-    }
-    params = {"category": "linear", "symbol": "XAUUSDT", "interval": timeframe, "limit": limit}
+def fetch_gateio_candles(limit=1000, timeframe="4h"):
+    print(f"\nFetching {limit} candles of PAXG_USDT from Gate.io ({timeframe})...")
+    url = "https://api.gateio.ws/api/v4/spot/candlesticks"
+    params = {"currency_pair": "PAXG_USDT", "interval": timeframe, "limit": limit}
     
     try:
-        resp = requests.get(url, params=params, headers=headers, timeout=15)
+        resp = requests.get(url, params=params, timeout=15)
+        data = resp.json()
         
-        # If it fails, print the raw HTML/text so we can see why
-        try:
-            data = resp.json()
-        except json.JSONDecodeError:
-            print(f"BYBIT BLOCKED US. Raw response: {resp.text[:200]}...")
-            return []
-            
-        if data.get("retCode") != 0:
-            print("Bybit API Error:", data.get('retMsg'))
-            return []
-            
-        raw = data["result"]["list"]
+        # Gate.io format: [timestamp, quote_vol, close, high, low, open, base_vol, window_closed]
         candles = []
-        for row in reversed(raw):
+        for row in reversed(data):
             candles.append({
-                "t": int(row[0]), "o": float(row[1]), "h": float(row[2]),
-                "l": float(row[3]), "c": float(row[4]), "v": float(row[5]),
+                "t": int(row[0]),
+                "c": float(row[2]),
+                "h": float(row[3]),
+                "l": float(row[4]),
+                "o": float(row[5]),
             })
         return candles
     except Exception as e:
@@ -86,6 +73,7 @@ def run_simulation(candles, zones, timeframe):
         
         if not in_trade:
             for zone in zones:
+                # LONG SETUP
                 if candle['c'] > sma and zone['type'] == "support":
                     if candle['l'] <= zone['price'] * 1.002 and candle['c'] > zone['price']:
                         in_trade = True; direction = "LONG"
@@ -93,6 +81,7 @@ def run_simulation(candles, zones, timeframe):
                         usdt = (capital * 1.0) * 0.10 
                         total_invested += usdt; position_size_qty += usdt / first_entry_price
                         break
+                # SHORT SETUP
                 elif candle['c'] < sma and zone['type'] == "resistance":
                     if candle['h'] >= zone['price'] * 0.998 and candle['c'] < zone['price']:
                         in_trade = True; direction = "SHORT"
@@ -145,12 +134,14 @@ def run_simulation(candles, zones, timeframe):
     print(f"Net Profit: {profit_pct:.2f}% (${capital:.2f})")
 
 if __name__ == "__main__":
-    c4h = fetch_bybit_candles(1000, "240")
+    # 4H Backtest
+    c4h = fetch_gateio_candles(1000, "4h")
     if c4h:
         z4h = find_zones(c4h)
         run_simulation(c4h, z4h, "4-Hour")
 
-    c1h = fetch_bybit_candles(1000, "60")
+    # 1H Backtest
+    c1h = fetch_gateio_candles(1000, "1h")
     if c1h:
         z1h = find_zones(c1h)
         run_simulation(c1h, z1h, "1-Hour")

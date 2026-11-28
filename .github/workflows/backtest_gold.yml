@@ -19,4 +19,5 @@ jobs:
         run: pip install requests
 
       - name: Run Backtest
-        run: python backtest_gold.py
+        run: python backtest_sniper.py
+        

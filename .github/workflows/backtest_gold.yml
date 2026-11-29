@@ -19,6 +19,7 @@ jobs:
         run: pip install requests
 
       - name: Run Backtest
-        run: python backtest_king_cfd.py
+        run: python backtest_king_fractal.py
+        
         
         

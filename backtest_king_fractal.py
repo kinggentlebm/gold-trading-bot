@@ -349,4 +349,4 @@ def main():
         print(f"  #{n:<3} {t['out']:<4} {t['pnl']:+.2f}%")
 
 if __name__ == "__main__":
-    main()y
+    main().

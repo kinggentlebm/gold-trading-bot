@@ -1,4 +1,5 @@
 {
   "position": null,
-  "last_processed_5m_ts": 0
+  "last_processed_5m_ts": 0,
+  "last_heartbeat": 0
 }

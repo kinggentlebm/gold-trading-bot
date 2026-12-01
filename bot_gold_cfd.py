@@ -3,6 +3,7 @@ King's Strategy — XAUUSD CFD Live Alert Bot (Gate.io TradFi)
 1H trend (SMA20) -> 1H zone -> 5m rejection/engulfing confirm
 SL below 1H zone + 0.1% buffer | TP at next 1H zone | Min R:R 2.5
 News blackout safety net: NFP (13:30 UTC) & FOMC (19:00 UTC) ± 30 min
+Includes Daily Heartbeat
 """
 
 import json, os, time, requests
@@ -81,7 +82,8 @@ def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE) as f:
             return json.load(f)
-    return {"position": None, "last_processed_5m_ts": 0}
+    # ADDED last_heartbeat HERE
+    return {"position": None, "last_processed_5m_ts": 0, "last_heartbeat": 0}
 
 def save_state(state):
     with open(STATE_FILE, "w") as f:
@@ -171,7 +173,6 @@ def find_entry_in_5m(m5, zone, direction, start_ts):
 # ================= MANAGE OPEN POSITION =================
 def manage_position(state, h1, m5):
     pos = state["position"]
-    last_price = m5[-1]["c"]
     h1_last = h1[-1]
 
     if pos["dir"] == "long":
@@ -213,7 +214,7 @@ def look_for_entry(state, h1, m5):
         print("Not enough 1H candles for SMA20")
         return
 
-    h1_window = h1[-SNR_LOOKBACK - 1:-1]  # exclude still-forming last candle
+    h1_window = h1[-SNR_LOOKBACK - 1:-1]
     supports = detect_zones(h1_window, "low", SNR_MIN_TOUCHES)
     resistances = detect_zones(h1_window, "high", SNR_MIN_TOUCHES)
 
@@ -233,7 +234,7 @@ def look_for_entry(state, h1, m5):
                 break
     elif trend == "down":
         for res in resistances:
-            if (last_5m["h"] >= res * (1 - TOUCH_TOL_UP)
+            if (last_5m["h"] >= res * (1 + TOUCH_TOL_UP)
                     and last_5m["h"] <= res * (1 + TOUCH_TOL_DOWN)):
                 signal = ("short", res)
                 break
@@ -290,6 +291,19 @@ def main():
 
     state = load_state()
     print(f"State: position={'YES' if state['position'] else 'NONE'}")
+
+    # --- DAILY HEARTBEAT ---
+    last_hb = state.get("last_heartbeat", 0)
+    now = time.time()
+    if now - last_hb > 86400: # 86400 seconds = 24 hours
+        trend_str = get_1h_trend(h1)
+        tg(f"💓 *Gold Bot Heartbeat*\n"
+           f"Status: Bot is alive and scanning.\n"
+           f"Trend: {trend_str}\n"
+           f"Time: {ts_now()}")
+        state["last_heartbeat"] = now
+        save_state(state)
+    # -----------------------
 
     if state["position"] is not None:
         manage_position(state, h1, m5)

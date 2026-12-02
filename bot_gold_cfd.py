@@ -1,16 +1,14 @@
 """
-King's Strategy — XAUUSD CFD Live Alert Bot (Gate.io TradFi)
-1H trend (SMA20) -> 1H zone -> 5m rejection/engulfing confirm
-SL below 1H zone + 0.1% buffer | TP at next 1H zone | Min R:R 2.5
-News blackout safety net: NFP (13:30 UTC) & FOMC (19:00 UTC) ± 30 min
-Includes Daily Heartbeat
+King's Strategy — XAUUSD + XAGUSD CFD Sniper Bot (Gate.io TradFi)
+单一头寸，两个品种竞争，先到先得。
+升级：部分止盈（TP 处平 50%）+ 移动止损（runner 阶段追踪）
 """
 
-import json, os, time, requests
+import json, os, requests
 from datetime import datetime, timezone
 
 # ================= CONFIG =================
-SYMBOL = "XAUUSD"
+PAIRS = ["XAUUSD", "XAGUSD"]   # 先到先得，顺序只影响同时触发时的优先级
 REST = "https://api.gateio.ws/api/v4"
 STATE_FILE = "state_gold_cfd.json"
 
@@ -29,7 +27,6 @@ TOUCH_TOL_DOWN = 0.008
 SL_BUFFER_PCT = 0.001
 FALLBACK_RR = 3.0
 MIN_RR = 2.5
-
 MAX_CONFIRM_HOURS = 2
 
 # ================= NEWS BLACKOUT =================
@@ -47,7 +44,7 @@ FOMC_DATES = [
 ]
 BLACKOUT_SECONDS = 30 * 60
 
-def _build_blackout_set():
+def _build_blackout():
     s = set()
     for d in NFP_DATES:
         dt = datetime.strptime(d, "%Y-%m-%d").replace(
@@ -59,10 +56,10 @@ def _build_blackout_set():
         s.add(int(dt.timestamp()))
     return s
 
-_BLACKOUT_TIMES = _build_blackout_set()
+_BLACKOUT = _build_blackout()
 
 def is_news_window(ts):
-    return any(abs(ts - e) <= BLACKOUT_SECONDS for e in _BLACKOUT_TIMES)
+    return any(abs(ts - e) <= BLACKOUT_SECONDS for e in _BLACKOUT)
 
 # ================= HELPERS =================
 def tg(msg):
@@ -79,32 +76,34 @@ def ts_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE) as f:
-            return json.load(f)
-    # ADDED last_heartbeat HERE
-    return {"position": None, "last_processed_5m_ts": 0, "last_heartbeat": 0}
+    if not os.path.exists(STATE_FILE):
+        return {"position": None}
+    with open(STATE_FILE) as f:
+        state = json.load(f)
+    # 兼容旧版 list 结构，只取第一个头寸
+    if "position" not in state:
+        old = state.pop("positions", [])
+        state["position"] = old[0] if old else None
+    return state
 
 def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
 
 # ================= DATA =================
-def fetch_klines(kline_type, limit):
-    r = requests.get(f"{REST}/tradfi/symbols/{SYMBOL}/klines",
+def fetch_klines(symbol, kline_type, limit):
+    r = requests.get(f"{REST}/tradfi/symbols/{symbol}/klines",
                      params={"kline_type": kline_type, "limit": limit},
                      timeout=20)
     r.raise_for_status()
     rows = r.json().get("data", {}).get("list", [])
-    out = []
-    for x in rows:
-        out.append({"t": int(x["t"]), "o": float(x["o"]), "h": float(x["h"]),
-                    "l": float(x["l"]), "c": float(x["c"])})
+    out = [{"t": int(x["t"]), "o": float(x["o"]), "h": float(x["h"]),
+            "l": float(x["l"]), "c": float(x["c"])} for x in rows]
     out.sort(key=lambda x: x["t"])
     return out
 
-# ================= ZONES / TREND / CONFIRM =================
-def detect_zones(candles, side, min_touches):
+# ================= ZONES / CONFIRM =================
+def detect_zones(candles, side):
     key = "l" if side == "low" else "h"
     vals = [c[key] for c in candles]
     w = SNR_SWING_WIN
@@ -124,13 +123,13 @@ def detect_zones(candles, side, min_touches):
             clusters[-1].append(s)
         else:
             clusters.append([s])
-    return [sum(c)/len(c) for c in clusters if len(c) >= min_touches]
+    return [sum(c)/len(c) for c in clusters if len(c) >= SNR_MIN_TOUCHES]
 
-def get_1h_trend(h1, n=20):
-    if len(h1) < n:
+def get_1h_trend(h1):
+    if len(h1) < SMA_LEN_1H:
         return None
-    closes = [c["c"] for c in h1[-n:]]
-    return "up" if closes[-1] > sum(closes) / n else "down"
+    closes = [c["c"] for c in h1[-SMA_LEN_1H:]]
+    return "up" if closes[-1] > sum(closes) / SMA_LEN_1H else "down"
 
 def is_bullish_confirm(c, prev, zone):
     if not (c["l"] <= zone * (1 + TOUCH_TOL_UP)
@@ -170,60 +169,92 @@ def find_entry_in_5m(m5, zone, direction, start_ts):
         prev = c
     return None
 
-# ================= MANAGE OPEN POSITION =================
-def manage_position(state, h1, m5):
-    pos = state["position"]
-    h1_last = h1[-1]
+# ================= MANAGE POSITION（核心升级） =================
+def check_position(pos, h1_last):
+    """
+    返回: 'closed_sl' | 'closed_trail' | 'partial_tp' | 'open'
+    phase='initial': 固定 SL + 固定 TP
+    phase='runner' : 追踪止损，无固定 TP
+    """
+    d = pos["dir"]
+    phase = pos.get("phase", "initial")
 
-    if pos["dir"] == "long":
+    # ---------- 1. 检查 SL（含 runner 阶段的移动止损） ----------
+    if d == "long":
         if h1_last["l"] <= pos["sl"]:
-            tg(f"🛑 *SL HIT* — `{SYMBOL}` LONG\n"
-               f"Entry: `{pos['entry']:.2f}` | SL: `{pos['sl']:.2f}`\n"
-               f"Time: {ts_now()}")
-            state["position"] = None
-            save_state(state)
-            return True
-        if h1_last["h"] >= pos["tp"]:
-            tg(f"✅ *TP HIT* — `{SYMBOL}` LONG\n"
-               f"Entry: `{pos['entry']:.2f}` | TP: `{pos['tp']:.2f}`\n"
-               f"Time: {ts_now()}")
-            state["position"] = None
-            save_state(state)
-            return True
+            return "closed_trail" if phase == "runner" else "closed_sl"
     else:
         if h1_last["h"] >= pos["sl"]:
-            tg(f"🛑 *SL HIT* — `{SYMBOL}` SHORT\n"
-               f"Entry: `{pos['entry']:.2f}` | SL: `{pos['sl']:.2f}`\n"
-               f"Time: {ts_now()}")
-            state["position"] = None
-            save_state(state)
-            return True
-        if h1_last["l"] <= pos["tp"]:
-            tg(f"✅ *TP HIT* — `{SYMBOL}` SHORT\n"
-               f"Entry: `{pos['entry']:.2f}` | TP: `{pos['tp']:.2f}`\n"
-               f"Time: {ts_now()}")
-            state["position"] = None
-            save_state(state)
-            return True
-    return False
+            return "closed_trail" if phase == "runner" else "closed_sl"
 
-# ================= LOOK FOR NEW ENTRY =================
-def look_for_entry(state, h1, m5):
-    trend = get_1h_trend(h1, SMA_LEN_1H)
-    if trend is None:
-        print("Not enough 1H candles for SMA20")
+    # ---------- 2. 检查 TP（仅 initial 阶段） ----------
+    if phase == "initial":
+        if d == "long" and h1_last["h"] >= pos["tp"]:
+            return "partial_tp"
+        if d == "short" and h1_last["l"] <= pos["tp"]:
+            return "partial_tp"
+
+    # ---------- 3. 更新 runner 的追踪极点 ----------
+    if phase == "runner":
+        if d == "long":
+            pos["trail_high"] = max(pos.get("trail_high", pos["entry"]), h1_last["h"])
+        else:
+            pos["trail_low"] = min(pos.get("trail_low", pos["entry"]), h1_last["l"])
+
+    return "open"
+
+def handle_partial_tp(pos):
+    """TP 触发：平 50%，SL 移到保本，切换为 runner 阶段。"""
+    pos["phase"] = "runner"
+    pos["sl"] = pos["entry"]  # 保本
+    pos["tp"] = None           # runner 阶段没有固定 TP
+    if pos["dir"] == "long":
+        pos["trail_high"] = pos["entry"]
+    else:
+        pos["trail_low"] = pos["entry"]
+
+    emoji = "🟢" if pos["dir"] == "long" else "🔴"
+    tg(f"🎯 *PARTIAL TP* — `{pos['pair']}` {pos['dir'].upper()}\n"
+       f"Price hit 1H target: `{pos['zone_tp']:.2f}`\n"
+       f"➡️ *Close 50% now* | Move SL to breakeven: `{pos['entry']:.2f}`\n"
+       f"Position is now a runner. Trailing SL will follow price.\n"
+       f"Time: {ts_now()}")
+
+def update_trailing_sl(pos, h1_last):
+    """根据 runner 阶段的追踪极点，向外移动 SL，只允许收紧。"""
+    if pos.get("phase") != "runner":
+        return
+    d = pos["dir"]
+    # 原始结构 SL 距离（用于确定追踪宽度）
+    trail_distance = pos.get("trail_distance")
+    if trail_distance is None:
         return
 
+    if d == "long":
+        new_sl = pos["trail_high"] - trail_distance
+        if new_sl > pos["sl"]:  # 只允许上移
+            pos["sl"] = new_sl
+    else:
+        new_sl = pos["trail_low"] + trail_distance
+        if new_sl < pos["sl"]:  # 只允许下移
+            pos["sl"] = new_sl
+
+# ================= NEW ENTRY SCAN =================
+def scan_for_entry(symbol, h1, m5):
+    trend = get_1h_trend(h1)
+    if trend is None:
+        return None
+
     h1_window = h1[-SNR_LOOKBACK - 1:-1]
-    supports = detect_zones(h1_window, "low", SNR_MIN_TOUCHES)
-    resistances = detect_zones(h1_window, "high", SNR_MIN_TOUCHES)
+    supports = detect_zones(h1_window, "low")
+    resistances = detect_zones(h1_window, "high")
 
     last_5m = m5[-1]
     ts = last_5m["t"]
 
     if is_news_window(ts):
-        print(f"News window — skipping {ts_now()}")
-        return
+        print(f"  {symbol}: news window — skip")
+        return None
 
     signal = None
     if trend == "up":
@@ -240,77 +271,116 @@ def look_for_entry(state, h1, m5):
                 break
 
     if signal is None:
-        return
+        return None
 
     direction, zone = signal
     entry = find_entry_in_5m(m5, zone, direction, ts)
     if entry is None:
-        print(f"Zone touch but no 5m confirmation")
-        return
+        return None
 
     if direction == "long":
         sl = zone * (1 - SL_BUFFER_PCT)
         if sl >= entry:
-            return
+            return None
         above = [r for r in resistances if r > entry]
         tp = min(above) if above else entry + (entry - sl) * FALLBACK_RR
         if (tp - entry) / (entry - sl) < MIN_RR:
-            print(f"R:R rejected ({(tp-entry)/(entry-sl):.2f} < {MIN_RR})")
-            return
+            return None
+        trail_distance = entry - sl
     else:
         sl = zone * (1 + SL_BUFFER_PCT)
         if sl <= entry:
-            return
+            return None
         below = [s for s in supports if s < entry]
         tp = max(below) if below else entry - (sl - entry) * FALLBACK_RR
         if (entry - tp) / (sl - entry) < MIN_RR:
-            print(f"R:R rejected ({(entry-tp)/(sl-entry):.2f} < {MIN_RR})")
-            return
+            return None
+        trail_distance = sl - entry
 
-    rr = abs(tp - entry) / abs(entry - sl)
-    state["position"] = {"dir": direction, "entry": entry,
-                         "sl": sl, "tp": tp, "zone": zone}
-    save_state(state)
-
-    emoji = "🟢" if direction == "long" else "🔴"
-    tg(f"{emoji} *{direction.upper()} ENTRY* — `{SYMBOL}`\n"
-       f"Zone: `{zone:.2f}` | Entry: `{entry:.2f}`\n"
-       f"SL: `{sl:.2f}` | TP: `{tp:.2f}`\n"
-       f"R:R: `{rr:.2f}`\n"
-       f"Time: {ts_now()}")
+    return {
+        "pair": symbol, "dir": direction, "entry": entry,
+        "sl": sl, "tp": tp, "zone": zone, "zone_tp": tp,
+        "phase": "initial",
+        "trail_distance": trail_distance,
+    }
 
 # ================= MAIN =================
 def main():
-    print(f"[{ts_now()}] Fetching XAUUSD data...")
-    h1 = fetch_klines("1h", 150)
-    m5 = fetch_klines("5m", 300)
-
-    if len(h1) < SMA_LEN_1H + 5:
-        print("Not enough data")
-        return
-
+    print(f"[{ts_now()}] Sniper scan: {PAIRS}")
     state = load_state()
-    print(f"State: position={'YES' if state['position'] else 'NONE'}")
+    pos = state["position"]
+    print(f"Open: {pos['pair'] if pos else 'NONE'}")
 
-    # --- DAILY HEARTBEAT ---
-    last_hb = state.get("last_heartbeat", 0)
-    now = time.time()
-    if now - last_hb > 86400: # 86400 seconds = 24 hours
-        trend_str = get_1h_trend(h1)
-        tg(f"💓 *Gold Bot Heartbeat*\n"
-           f"Status: Bot is alive and scanning.\n"
-           f"Trend: {trend_str}\n"
-           f"Time: {ts_now()}")
-        state["last_heartbeat"] = now
+    # ---------- 1. 管理现有头寸 ----------
+    if pos is not None:
+        sym = pos["pair"]
+        try:
+            h1 = fetch_klines(sym, "1h", 150)
+            if len(h1) < SMA_LEN_1H + 5:
+                print(f"  {sym}: not enough 1H data")
+                return
+            h1_last = h1[-1]
+
+            status = check_position(pos, h1_last)
+
+            if status == "closed_sl":
+                tg(f"🛑 *SL HIT* — `{sym}` {pos['dir'].upper()}\n"
+                   f"Entry: `{pos['entry']:.2f}` | SL: `{pos['sl']:.2f}`\n"
+                   f"Time: {ts_now()}")
+                state["position"] = None
+                save_state(state)
+                return
+            if status == "closed_trail":
+                tg(f"🔒 *TRAILING STOP* — `{sym}` {pos['dir'].upper()}\n"
+                   f"Entry: `{pos['entry']:.2f}` | Exit: `{pos['sl']:.2f}`\n"
+                   f"Time: {ts_now()}")
+                state["position"] = None
+                save_state(state)
+                return
+            if status == "partial_tp":
+                handle_partial_tp(pos)
+                save_state(state)
+                return  # 本轮不再扫描新入场
+
+            # runner 阶段：更新移动止损
+            update_trailing_sl(pos, h1_last)
+            save_state(state)
+            print(f"  {sym}: {pos['phase']} | SL={pos['sl']:.4f}")
+            return  # 已有头寸，不扫描新入场
+
+        except Exception as e:
+            print(f"  {sym}: manage error ({e}) — keep position")
+            return
+
+    # ---------- 2. 无头寸：扫描所有品种，先到先得 ----------
+    for sym in PAIRS:
+        try:
+            h1 = fetch_klines(sym, "1h", 150)
+            m5 = fetch_klines(sym, "5m", 300)
+            if len(h1) < SMA_LEN_1H + 5:
+                print(f"  {sym}: not enough data")
+                continue
+        except Exception as e:
+            print(f"  {sym}: fetch failed ({e})")
+            continue
+
+        new_pos = scan_for_entry(sym, h1, m5)
+        if new_pos is None:
+            continue
+
+        state["position"] = new_pos
         save_state(state)
-    # -----------------------
 
-    if state["position"] is not None:
-        manage_position(state, h1, m5)
-    else:
-        look_for_entry(state, h1, m5)
+        emoji = "🟢" if new_pos["dir"] == "long" else "🔴"
+        tg(f"{emoji} *{new_pos['dir'].upper()} ENTRY* — `{sym}`\n"
+           f"Zone: `{new_pos['zone']:.2f}` | Entry: `{new_pos['entry']:.2f}`\n"
+           f"SL: `{new_pos['sl']:.2f}` | TP: `{new_pos['tp']:.2f}`\n"
+           f"R:R: `{abs(new_pos['tp']-new_pos['entry'])/abs(new_pos['entry']-new_pos['sl']):.2f}`\n"
+           f"Time: {ts_now()}")
+        print(f"  {sym}: entry fired")
+        return  # 先到先得，不再扫描另一个品种
 
-    print("Done.")
+    print("  no setup on any pair")
 
 if __name__ == "__main__":
     main()

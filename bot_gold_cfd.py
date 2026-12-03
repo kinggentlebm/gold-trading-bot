@@ -1,13 +1,16 @@
 """
 King's Strategy — XAUUSD + XAGUSD CFD Sniper Bot (Gate.io TradFi)
-Includes Partial TP, Trailing SL, and Daily Heartbeat.
+单一头寸，两个品种竞争，先到先得。
+升级：部分止盈（TP 处平 50%）+ 移动止损（runner 阶段追踪）
+Includes Detailed Daily Heartbeat
 """
 
-import json, os, time, requests
+import json, os, requests
 from datetime import datetime, timezone
+import time
 
 # ================= CONFIG =================
-PAIRS = ["XAUUSD", "XAGUSD"]
+PAIRS = ["XAUUSD", "XAGUSD"]   
 REST = "https://api.gateio.ws/api/v4"
 STATE_FILE = "state_gold_cfd.json"
 
@@ -15,7 +18,6 @@ TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 
 SMA_LEN_1H = 20
-
 SNR_LOOKBACK = 100
 SNR_SWING_WIN = 3
 SNR_CLUSTER_TOL = 0.005
@@ -89,7 +91,6 @@ def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
 
-# ================= DATA =================
 def fetch_klines(symbol, kline_type, limit):
     r = requests.get(f"{REST}/tradfi/symbols/{symbol}/klines",
                      params={"kline_type": kline_type, "limit": limit},
@@ -196,8 +197,8 @@ def check_position(pos, h1_last):
 
 def handle_partial_tp(pos):
     pos["phase"] = "runner"
-    pos["sl"] = pos["entry"]
-    pos["tp"] = None
+    pos["sl"] = pos["entry"]  
+    pos["tp"] = None           
     if pos["dir"] == "long":
         pos["trail_high"] = pos["entry"]
     else:
@@ -220,11 +221,11 @@ def update_trailing_sl(pos, h1_last):
 
     if d == "long":
         new_sl = pos["trail_high"] - trail_distance
-        if new_sl > pos["sl"]:
+        if new_sl > pos["sl"]: 
             pos["sl"] = new_sl
     else:
         new_sl = pos["trail_low"] + trail_distance
-        if new_sl < pos["sl"]:
+        if new_sl < pos["sl"]: 
             pos["sl"] = new_sl
 
 # ================= NEW ENTRY SCAN =================
@@ -299,19 +300,52 @@ def main():
     pos = state["position"]
     print(f"Open: {pos['pair'] if pos else 'NONE'}")
 
-    # --- DAILY HEARTBEAT ---
+    # --- DETAILED DAILY HEARTBEAT ---
     last_hb = state.get("last_heartbeat", 0)
     now = time.time()
-    if now - last_hb > 86400: # 86400 seconds = 24 hours
-        tg(f"💓 *Gold/Silver Bot Heartbeat*\n"
-           f"Status: Alive and scanning {PAIRS}.\n"
-           f"Open position: {pos['pair'] if pos else 'NONE'}\n"
+    if now - last_hb > 86400: 
+        pos_status = "No open trades."
+        if state["position"] is not None:
+            p = state["position"]
+            pair = p["pair"]
+            direction = p["dir"].upper()
+            entry = p["entry"]
+            phase = p.get("phase", "initial")
+            sl = p["sl"]
+            tp = p.get("tp", "Trailing")
+            
+            try:
+                current_candles = fetch_klines(pair, "5m", 1)
+                current_price = current_candles[-1]["c"] if current_candles else entry
+                if direction == "LONG":
+                    pnl = ((current_price - entry) / entry) * 100
+                else:
+                    pnl = ((entry - current_price) / entry) * 100
+                
+                pos_status = (f"*Open Trade:* {pair} {direction}\n"
+                              f"Phase: {phase.upper()}\n"
+                              f"Entry: {entry:.2f} | Now: {current_price:.2f}\n"
+                              f"PnL: {pnl:+.2f}%\n"
+                              f"SL: {sl:.2f} | TP: {tp}\n")
+            except:
+                pos_status = f"*Open Trade:* {pair} {direction} (Fetch failed)\n"
+
+        try:
+            h1 = fetch_klines("XAUUSD", "1h", 150)
+            trend_str = get_1h_trend(h1)
+        except:
+            trend_str = "Unknown"
+
+        tg(f"💓 *Gold Bot Heartbeat*\n"
+           f"Status: Scanning XAUUSD & XAGUSD.\n"
+           f"1H Trend: {trend_str}\n"
+           f"{pos_status}"
            f"Time: {ts_now()}")
         state["last_heartbeat"] = now
         save_state(state)
     # -----------------------
 
-    # ---------- 1. 管理现有头寸 ----------
+    # ---------- 1. Manage open position ----------
     if pos is not None:
         sym = pos["pair"]
         try:
@@ -340,18 +374,18 @@ def main():
             if status == "partial_tp":
                 handle_partial_tp(pos)
                 save_state(state)
-                return
+                return  
 
             update_trailing_sl(pos, h1_last)
             save_state(state)
             print(f"  {sym}: {pos['phase']} | SL={pos['sl']:.4f}")
-            return
+            return  
 
         except Exception as e:
             print(f"  {sym}: manage error ({e}) — keep position")
             return
 
-    # ---------- 2. 无头寸：扫描所有品种 ----------
+    # ---------- 2. Scan new entries ----------
     for sym in PAIRS:
         try:
             h1 = fetch_klines(sym, "1h", 150)
@@ -377,7 +411,7 @@ def main():
            f"R:R: `{abs(new_pos['tp']-new_pos['entry'])/abs(new_pos['entry']-new_pos['sl']):.2f}`\n"
            f"Time: {ts_now()}")
         print(f"  {sym}: entry fired")
-        return
+        return  
 
     print("  no setup on any pair")
 

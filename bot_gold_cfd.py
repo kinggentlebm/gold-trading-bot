@@ -1,14 +1,13 @@
 """
 King's Strategy — XAUUSD + XAGUSD CFD Sniper Bot (Gate.io TradFi)
-单一头寸，两个品种竞争，先到先得。
-升级：部分止盈（TP 处平 50%）+ 移动止损（runner 阶段追踪）
+Includes Partial TP, Trailing SL, and Daily Heartbeat.
 """
 
-import json, os, requests
+import json, os, time, requests
 from datetime import datetime, timezone
 
 # ================= CONFIG =================
-PAIRS = ["XAUUSD", "XAGUSD"]   # 先到先得，顺序只影响同时触发时的优先级
+PAIRS = ["XAUUSD", "XAGUSD"]
 REST = "https://api.gateio.ws/api/v4"
 STATE_FILE = "state_gold_cfd.json"
 
@@ -77,13 +76,13 @@ def ts_now():
 
 def load_state():
     if not os.path.exists(STATE_FILE):
-        return {"position": None}
+        return {"position": None, "last_heartbeat": 0}
     with open(STATE_FILE) as f:
         state = json.load(f)
-    # 兼容旧版 list 结构，只取第一个头寸
     if "position" not in state:
         old = state.pop("positions", [])
         state["position"] = old[0] if old else None
+    state.setdefault("last_heartbeat", 0)
     return state
 
 def save_state(state):
@@ -169,17 +168,11 @@ def find_entry_in_5m(m5, zone, direction, start_ts):
         prev = c
     return None
 
-# ================= MANAGE POSITION（核心升级） =================
+# ================= MANAGE POSITION =================
 def check_position(pos, h1_last):
-    """
-    返回: 'closed_sl' | 'closed_trail' | 'partial_tp' | 'open'
-    phase='initial': 固定 SL + 固定 TP
-    phase='runner' : 追踪止损，无固定 TP
-    """
     d = pos["dir"]
     phase = pos.get("phase", "initial")
 
-    # ---------- 1. 检查 SL（含 runner 阶段的移动止损） ----------
     if d == "long":
         if h1_last["l"] <= pos["sl"]:
             return "closed_trail" if phase == "runner" else "closed_sl"
@@ -187,14 +180,12 @@ def check_position(pos, h1_last):
         if h1_last["h"] >= pos["sl"]:
             return "closed_trail" if phase == "runner" else "closed_sl"
 
-    # ---------- 2. 检查 TP（仅 initial 阶段） ----------
     if phase == "initial":
         if d == "long" and h1_last["h"] >= pos["tp"]:
             return "partial_tp"
         if d == "short" and h1_last["l"] <= pos["tp"]:
             return "partial_tp"
 
-    # ---------- 3. 更新 runner 的追踪极点 ----------
     if phase == "runner":
         if d == "long":
             pos["trail_high"] = max(pos.get("trail_high", pos["entry"]), h1_last["h"])
@@ -204,10 +195,9 @@ def check_position(pos, h1_last):
     return "open"
 
 def handle_partial_tp(pos):
-    """TP 触发：平 50%，SL 移到保本，切换为 runner 阶段。"""
     pos["phase"] = "runner"
-    pos["sl"] = pos["entry"]  # 保本
-    pos["tp"] = None           # runner 阶段没有固定 TP
+    pos["sl"] = pos["entry"]
+    pos["tp"] = None
     if pos["dir"] == "long":
         pos["trail_high"] = pos["entry"]
     else:
@@ -221,22 +211,20 @@ def handle_partial_tp(pos):
        f"Time: {ts_now()}")
 
 def update_trailing_sl(pos, h1_last):
-    """根据 runner 阶段的追踪极点，向外移动 SL，只允许收紧。"""
     if pos.get("phase") != "runner":
         return
     d = pos["dir"]
-    # 原始结构 SL 距离（用于确定追踪宽度）
     trail_distance = pos.get("trail_distance")
     if trail_distance is None:
         return
 
     if d == "long":
         new_sl = pos["trail_high"] - trail_distance
-        if new_sl > pos["sl"]:  # 只允许上移
+        if new_sl > pos["sl"]:
             pos["sl"] = new_sl
     else:
         new_sl = pos["trail_low"] + trail_distance
-        if new_sl < pos["sl"]:  # 只允许下移
+        if new_sl < pos["sl"]:
             pos["sl"] = new_sl
 
 # ================= NEW ENTRY SCAN =================
@@ -311,6 +299,18 @@ def main():
     pos = state["position"]
     print(f"Open: {pos['pair'] if pos else 'NONE'}")
 
+    # --- DAILY HEARTBEAT ---
+    last_hb = state.get("last_heartbeat", 0)
+    now = time.time()
+    if now - last_hb > 86400: # 86400 seconds = 24 hours
+        tg(f"💓 *Gold/Silver Bot Heartbeat*\n"
+           f"Status: Alive and scanning {PAIRS}.\n"
+           f"Open position: {pos['pair'] if pos else 'NONE'}\n"
+           f"Time: {ts_now()}")
+        state["last_heartbeat"] = now
+        save_state(state)
+    # -----------------------
+
     # ---------- 1. 管理现有头寸 ----------
     if pos is not None:
         sym = pos["pair"]
@@ -340,19 +340,18 @@ def main():
             if status == "partial_tp":
                 handle_partial_tp(pos)
                 save_state(state)
-                return  # 本轮不再扫描新入场
+                return
 
-            # runner 阶段：更新移动止损
             update_trailing_sl(pos, h1_last)
             save_state(state)
             print(f"  {sym}: {pos['phase']} | SL={pos['sl']:.4f}")
-            return  # 已有头寸，不扫描新入场
+            return
 
         except Exception as e:
             print(f"  {sym}: manage error ({e}) — keep position")
             return
 
-    # ---------- 2. 无头寸：扫描所有品种，先到先得 ----------
+    # ---------- 2. 无头寸：扫描所有品种 ----------
     for sym in PAIRS:
         try:
             h1 = fetch_klines(sym, "1h", 150)
@@ -378,7 +377,7 @@ def main():
            f"R:R: `{abs(new_pos['tp']-new_pos['entry'])/abs(new_pos['entry']-new_pos['sl']):.2f}`\n"
            f"Time: {ts_now()}")
         print(f"  {sym}: entry fired")
-        return  # 先到先得，不再扫描另一个品种
+        return
 
     print("  no setup on any pair")
 

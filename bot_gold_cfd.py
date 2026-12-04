@@ -1,7 +1,7 @@
 """
 King's Strategy — XAUUSD + XAGUSD CFD Sniper Bot (Gate.io TradFi)
 One position at a time. First pair to signal wins.
-Upgrades: Partial TP + Trailing SL + Heartbeat + Chart on entry
+Partial TP + Trailing SL + Heartbeat + Chart on entry + diagnostics
 """
 
 import json, os, time, requests
@@ -262,6 +262,7 @@ def update_trailing_sl(pos, h1_last):
 def scan_for_entry(symbol, h1, m5):
     trend = get_1h_trend(h1)
     if trend is None:
+        print(f"  {symbol}: not enough 1H candles")
         return None
 
     h1_window = h1[-SNR_LOOKBACK - 1:-1]
@@ -290,29 +291,37 @@ def scan_for_entry(symbol, h1, m5):
                 break
 
     if signal is None:
+        print(f"  {symbol}: no zone touch")
         return None
 
     direction, zone = signal
     entry = find_entry_in_5m(m5, zone, direction, ts)
     if entry is None:
+        print(f"  {symbol}: zone touched, no 5m confirm")
         return None
 
     if direction == "long":
         sl = zone * (1 - SL_BUFFER_PCT)
         if sl >= entry:
+            print(f"  {symbol}: invalid SL (sl >= entry)")
             return None
         above = [r for r in resistances if r > entry]
         tp = min(above) if above else entry + (entry - sl) * FALLBACK_RR
-        if (tp - entry) / (entry - sl) < MIN_RR:
+        rr = (tp - entry) / (entry - sl)
+        if rr < MIN_RR:
+            print(f"  {symbol}: R:R rejected ({rr:.2f} < {MIN_RR})")
             return None
         trail_distance = entry - sl
     else:
         sl = zone * (1 + SL_BUFFER_PCT)
         if sl <= entry:
+            print(f"  {symbol}: invalid SL (sl <= entry)")
             return None
         below = [s for s in supports if s < entry]
         tp = max(below) if below else entry - (sl - entry) * FALLBACK_RR
-        if (entry - tp) / (sl - entry) < MIN_RR:
+        rr = (entry - tp) / (sl - entry)
+        if rr < MIN_RR:
+            print(f"  {symbol}: R:R rejected ({rr:.2f} < {MIN_RR})")
             return None
         trail_distance = sl - entry
 
@@ -341,7 +350,6 @@ def main():
             sl = p["sl"]
             tp = p.get("tp", "Trailing")
             try:
-                # FIX: fetch 3 candles so we always get at least one closed
                 current_candles = fetch_klines(pair, "5m", 3)
                 current_price = current_candles[-1]["c"] if current_candles else entry
                 pnl = ((current_price - entry) / entry) * 100 if direction == "LONG" \
@@ -352,7 +360,6 @@ def main():
             except:
                 pos_status = f"*Open Trade:* {pair} {direction} (Fetch failed)\n"
 
-        # FIX: fetch h1 for the reference symbol (open pair or first pair)
         try:
             ref_pair = pos["pair"] if pos else PAIRS[0]
             h1_ref = fetch_klines(ref_pair, "1h", 150)
@@ -404,6 +411,7 @@ def main():
 
     # 2. No position: scan all pairs, first-come-first-served
     for sym in PAIRS:
+        print(f"  Scanning {sym}...")
         try:
             h1 = fetch_klines(sym, "1h", 150)
             m5 = fetch_klines(sym, "5m", 300)

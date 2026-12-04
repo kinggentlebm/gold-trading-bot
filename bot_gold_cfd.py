@@ -1,16 +1,14 @@
 """
 King's Strategy — XAUUSD + XAGUSD CFD Sniper Bot (Gate.io TradFi)
-单一头寸，两个品种竞争，先到先得。
-升级：部分止盈（TP 处平 50%）+ 移动止损（runner 阶段追踪）
-Includes Detailed Daily Heartbeat
+One position at a time. First pair to signal wins.
+Upgrades: Partial TP + Trailing SL + Heartbeat + Chart on entry
 """
 
-import json, os, requests
+import json, os, time, requests
 from datetime import datetime, timezone
-import time
 
 # ================= CONFIG =================
-PAIRS = ["XAUUSD", "XAGUSD"]   
+PAIRS = ["XAUUSD", "XAGUSD"]
 REST = "https://api.gateio.ws/api/v4"
 STATE_FILE = "state_gold_cfd.json"
 
@@ -24,7 +22,6 @@ SNR_CLUSTER_TOL = 0.005
 SNR_MIN_TOUCHES = 2
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
-
 SL_BUFFER_PCT = 0.001
 FALLBACK_RR = 3.0
 MIN_RR = 2.5
@@ -48,12 +45,10 @@ BLACKOUT_SECONDS = 30 * 60
 def _build_blackout():
     s = set()
     for d in NFP_DATES:
-        dt = datetime.strptime(d, "%Y-%m-%d").replace(
-            hour=13, minute=30, tzinfo=timezone.utc)
+        dt = datetime.strptime(d, "%Y-%m-%d").replace(hour=13, minute=30, tzinfo=timezone.utc)
         s.add(int(dt.timestamp()))
     for d in FOMC_DATES:
-        dt = datetime.strptime(d, "%Y-%m-%d").replace(
-            hour=19, minute=0, tzinfo=timezone.utc)
+        dt = datetime.strptime(d, "%Y-%m-%d").replace(hour=19, minute=0, tzinfo=timezone.utc)
         s.add(int(dt.timestamp()))
     return s
 
@@ -73,6 +68,42 @@ def tg(msg):
     except Exception as e:
         print(f"telegram error: {e}")
 
+def tg_photo(caption, photo_path):
+    try:
+        with open(photo_path, "rb") as f:
+            requests.post(
+                f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
+                data={"chat_id": TG_CHAT_ID, "caption": caption, "parse_mode": "Markdown"},
+                files={"photo": f}, timeout=30,
+            )
+    except Exception as e:
+        print(f"telegram photo error: {e} — text fallback")
+        tg(caption)
+
+def build_chart(candles, title, lines, out_path="/tmp/chart.png"):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import mplfinance as mpf
+    import pandas as pd
+
+    df = pd.DataFrame(candles[-80:])
+    df["t"] = pd.to_datetime(df["t"], unit="s", utc=True)
+    df = df.set_index("t")
+    df = df.rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close"})
+
+    fig, axes = mpf.plot(df, type="candle", style="yahoo",
+                         title=title, returnfig=True, figsize=(12, 6))
+    ax = axes[0]
+    for price, color, label, ls in lines:
+        if price is None:
+            continue
+        ax.axhline(price, color=color, linestyle=ls, linewidth=1.2, label=label)
+    ax.legend(loc="upper left", fontsize=9)
+    fig.savefig(out_path, dpi=100, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
 def ts_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
@@ -81,16 +112,17 @@ def load_state():
         return {"position": None, "last_heartbeat": 0}
     with open(STATE_FILE) as f:
         state = json.load(f)
+    state.setdefault("last_heartbeat", 0)
     if "position" not in state:
         old = state.pop("positions", [])
         state["position"] = old[0] if old else None
-    state.setdefault("last_heartbeat", 0)
     return state
 
 def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
 
+# ================= DATA =================
 def fetch_klines(symbol, kline_type, limit):
     r = requests.get(f"{REST}/tradfi/symbols/{symbol}/klines",
                      params={"kline_type": kline_type, "limit": limit},
@@ -102,7 +134,7 @@ def fetch_klines(symbol, kline_type, limit):
     out.sort(key=lambda x: x["t"])
     return out
 
-# ================= ZONES / CONFIRM =================
+# ================= ZONES / TREND / CONFIRM =================
 def detect_zones(candles, side):
     key = "l" if side == "low" else "h"
     vals = [c[key] for c in candles]
@@ -197,14 +229,13 @@ def check_position(pos, h1_last):
 
 def handle_partial_tp(pos):
     pos["phase"] = "runner"
-    pos["sl"] = pos["entry"]  
-    pos["tp"] = None           
+    pos["sl"] = pos["entry"]
+    pos["tp"] = None
     if pos["dir"] == "long":
         pos["trail_high"] = pos["entry"]
     else:
         pos["trail_low"] = pos["entry"]
 
-    emoji = "🟢" if pos["dir"] == "long" else "🔴"
     tg(f"🎯 *PARTIAL TP* — `{pos['pair']}` {pos['dir'].upper()}\n"
        f"Price hit 1H target: `{pos['zone_tp']:.2f}`\n"
        f"➡️ *Close 50% now* | Move SL to breakeven: `{pos['entry']:.2f}`\n"
@@ -218,14 +249,13 @@ def update_trailing_sl(pos, h1_last):
     trail_distance = pos.get("trail_distance")
     if trail_distance is None:
         return
-
     if d == "long":
         new_sl = pos["trail_high"] - trail_distance
-        if new_sl > pos["sl"]: 
+        if new_sl > pos["sl"]:
             pos["sl"] = new_sl
     else:
         new_sl = pos["trail_low"] + trail_distance
-        if new_sl < pos["sl"]: 
+        if new_sl < pos["sl"]:
             pos["sl"] = new_sl
 
 # ================= NEW ENTRY SCAN =================
@@ -286,12 +316,9 @@ def scan_for_entry(symbol, h1, m5):
             return None
         trail_distance = sl - entry
 
-    return {
-        "pair": symbol, "dir": direction, "entry": entry,
-        "sl": sl, "tp": tp, "zone": zone, "zone_tp": tp,
-        "phase": "initial",
-        "trail_distance": trail_distance,
-    }
+    return {"pair": symbol, "dir": direction, "entry": entry,
+            "sl": sl, "tp": tp, "zone": zone, "zone_tp": tp,
+            "phase": "initial", "trail_distance": trail_distance}
 
 # ================= MAIN =================
 def main():
@@ -303,7 +330,7 @@ def main():
     # --- DETAILED DAILY HEARTBEAT ---
     last_hb = state.get("last_heartbeat", 0)
     now = time.time()
-    if now - last_hb > 86400: 
+    if now - last_hb > 86400:
         pos_status = "No open trades."
         if state["position"] is not None:
             p = state["position"]
@@ -313,39 +340,33 @@ def main():
             phase = p.get("phase", "initial")
             sl = p["sl"]
             tp = p.get("tp", "Trailing")
-            
             try:
-                current_candles = fetch_klines(pair, "5m", 1)
+                # FIX: fetch 3 candles so we always get at least one closed
+                current_candles = fetch_klines(pair, "5m", 3)
                 current_price = current_candles[-1]["c"] if current_candles else entry
-                if direction == "LONG":
-                    pnl = ((current_price - entry) / entry) * 100
-                else:
-                    pnl = ((entry - current_price) / entry) * 100
-                
-                pos_status = (f"*Open Trade:* {pair} {direction}\n"
-                              f"Phase: {phase.upper()}\n"
+                pnl = ((current_price - entry) / entry) * 100 if direction == "LONG" \
+                      else ((entry - current_price) / entry) * 100
+                pos_status = (f"*Open Trade:* {pair} {direction}\nPhase: {phase.upper()}\n"
                               f"Entry: {entry:.2f} | Now: {current_price:.2f}\n"
-                              f"PnL: {pnl:+.2f}%\n"
-                              f"SL: {sl:.2f} | TP: {tp}\n")
+                              f"PnL: {pnl:+.2f}%\nSL: {sl:.2f} | TP: {tp}\n")
             except:
                 pos_status = f"*Open Trade:* {pair} {direction} (Fetch failed)\n"
 
+        # FIX: fetch h1 for the reference symbol (open pair or first pair)
         try:
-            h1 = fetch_klines("XAUUSD", "1h", 150)
-            trend_str = get_1h_trend(h1)
+            ref_pair = pos["pair"] if pos else PAIRS[0]
+            h1_ref = fetch_klines(ref_pair, "1h", 150)
+            trend_str = get_1h_trend(h1_ref)
         except:
-            trend_str = "Unknown"
+            trend_str = "N/A"
 
-        tg(f"💓 *Gold Bot Heartbeat*\n"
-           f"Status: Scanning XAUUSD & XAGUSD.\n"
-           f"1H Trend: {trend_str}\n"
-           f"{pos_status}"
-           f"Time: {ts_now()}")
+        tg(f"💓 *Gold Bot Heartbeat*\nStatus: Scanning XAUUSD & XAGUSD.\n"
+           f"1H Trend: {trend_str}\n{pos_status}Time: {ts_now()}")
         state["last_heartbeat"] = now
         save_state(state)
     # -----------------------
 
-    # ---------- 1. Manage open position ----------
+    # 1. Manage existing position
     if pos is not None:
         sym = pos["pair"]
         try:
@@ -354,38 +375,34 @@ def main():
                 print(f"  {sym}: not enough 1H data")
                 return
             h1_last = h1[-1]
-
             status = check_position(pos, h1_last)
 
             if status == "closed_sl":
                 tg(f"🛑 *SL HIT* — `{sym}` {pos['dir'].upper()}\n"
-                   f"Entry: `{pos['entry']:.2f}` | SL: `{pos['sl']:.2f}`\n"
-                   f"Time: {ts_now()}")
+                   f"Entry: `{pos['entry']:.2f}` | SL: `{pos['sl']:.2f}`\nTime: {ts_now()}")
                 state["position"] = None
                 save_state(state)
                 return
             if status == "closed_trail":
                 tg(f"🔒 *TRAILING STOP* — `{sym}` {pos['dir'].upper()}\n"
-                   f"Entry: `{pos['entry']:.2f}` | Exit: `{pos['sl']:.2f}`\n"
-                   f"Time: {ts_now()}")
+                   f"Entry: `{pos['entry']:.2f}` | Exit: `{pos['sl']:.2f}`\nTime: {ts_now()}")
                 state["position"] = None
                 save_state(state)
                 return
             if status == "partial_tp":
                 handle_partial_tp(pos)
                 save_state(state)
-                return  
+                return
 
             update_trailing_sl(pos, h1_last)
             save_state(state)
             print(f"  {sym}: {pos['phase']} | SL={pos['sl']:.4f}")
-            return  
-
+            return
         except Exception as e:
             print(f"  {sym}: manage error ({e}) — keep position")
             return
 
-    # ---------- 2. Scan new entries ----------
+    # 2. No position: scan all pairs, first-come-first-served
     for sym in PAIRS:
         try:
             h1 = fetch_klines(sym, "1h", 150)
@@ -405,13 +422,30 @@ def main():
         save_state(state)
 
         emoji = "🟢" if new_pos["dir"] == "long" else "🔴"
-        tg(f"{emoji} *{new_pos['dir'].upper()} ENTRY* — `{sym}`\n"
-           f"Zone: `{new_pos['zone']:.2f}` | Entry: `{new_pos['entry']:.2f}`\n"
-           f"SL: `{new_pos['sl']:.2f}` | TP: `{new_pos['tp']:.2f}`\n"
-           f"R:R: `{abs(new_pos['tp']-new_pos['entry'])/abs(new_pos['entry']-new_pos['sl']):.2f}`\n"
-           f"Time: {ts_now()}")
+        rr = abs(new_pos["tp"] - new_pos["entry"]) / abs(new_pos["entry"] - new_pos["sl"])
+        caption = (f"{emoji} *{new_pos['dir'].upper()} ENTRY* — `{sym}`\n"
+                   f"Zone: `{new_pos['zone']:.2f}` | Entry: `{new_pos['entry']:.2f}`\n"
+                   f"SL: `{new_pos['sl']:.2f}` | TP: `{new_pos['tp']:.2f}`\n"
+                   f"R:R: `{rr:.2f}`\nTime: {ts_now()}")
+
+        try:
+            chart_path = build_chart(
+                h1,
+                title=f"{sym} — {new_pos['dir'].upper()} Entry (1H)",
+                lines=[
+                    (new_pos["zone"], "orange", f"Zone {new_pos['zone']:.2f}", ":"),
+                    (new_pos["entry"], "blue", f"Entry {new_pos['entry']:.2f}", "--"),
+                    (new_pos["sl"], "red", f"SL {new_pos['sl']:.2f}", "--"),
+                    (new_pos["tp"], "green", f"TP {new_pos['tp']:.2f}", "--"),
+                ],
+            )
+            tg_photo(caption, chart_path)
+        except Exception as e:
+            print(f"chart failed for {sym}: {e}")
+            tg(caption)
+
         print(f"  {sym}: entry fired")
-        return  
+        return
 
     print("  no setup on any pair")
 

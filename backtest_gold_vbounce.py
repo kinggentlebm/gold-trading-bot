@@ -7,7 +7,7 @@ REST = "https://api.gateio.ws/api/v4"
 STARTING_CAPITAL = 10.0
 FEE_RATE = 0.001
 
-# Original Winning Params (SMA20 Filter + R:R 2.5)
+# Original Winning Params
 SMA_LEN_1H = 20
 SNR_LOOKBACK = 100
 SNR_SWING_WIN = 3
@@ -66,11 +66,26 @@ def is_bullish_confirm(c, prev, zone):
     return (lower_wick >= body * 0.5 or (prev is not None and c["c"] > prev["h"] and c["o"] <= prev["c"]))
 
 def is_bearish_confirm(c, prev, zone):
-    if not (c["h"] >= zone * (1 + TOUCH_TOL_UP) and c["h"] <= zone * (1 - TOUCH_TOL_DOWN)): return False
+    if not (c["h"] >= zone * (1 + TOUCH_TOL_UP) and c["h"] <= zone * (1 + TOUCH_TOL_DOWN)): return False
     if c["c"] >= c["o"]: return False
     body = abs(c["c"] - c["o"])
     upper_wick = c["h"] - max(c["o"], c["c"])
     return (upper_wick >= body * 0.5 or (prev is not None and c["c"] < prev["l"] and c["o"] >= prev["c"]))
+
+def find_entry_in_5m(m5, start_ts, zone, direction):
+    # Looks up to 2 hours ahead for the trigger
+    end_ts = start_ts + MAX_CONFIRM_HOURS * 3600
+    prev = None
+    for c in m5:
+        if c["t"] < start_ts: 
+            prev = c
+            continue
+        if c["t"] > end_ts: break
+        
+        hit = (is_bullish_confirm(c, prev, zone) if direction == "long" else is_bearish_confirm(c, prev, zone))
+        if hit: return c["c"]
+        prev = c
+    return None
 
 def run_backtest():
     h1 = fetch_tradfi(SYMBOL, "1h", 1500)
@@ -89,12 +104,6 @@ def run_backtest():
     sl = 0
     tp = 0
     trades = []
-
-    m5_by_hour = {}
-    for c in m5:
-        hour_ts = (c["t"] // 3600) * 3600
-        m5_by_hour.setdefault(hour_ts, []).append(c)
-    for v in m5_by_hour.values(): v.sort(key=lambda x: x["t"])
 
     for i in range(SNR_LOOKBACK, len(h1)):
         current_h1 = h1[i]
@@ -125,47 +134,43 @@ def run_backtest():
                     in_trade = False
             if in_trade: continue
 
-        # 1. SMA20 Filter
+        # SMA20 Filter
         sma20 = compute_sma(h1[:i], SMA_LEN_1H)
         if sma20 is None: continue
 
-        # 2. Zones
+        # Zones
         h1_window = h1[i - SNR_LOOKBACK:i]
         supports = detect_zones(h1_window, "low")
         resistances = detect_zones(h1_window, "high")
-        block_5m = m5_by_hour.get(ts, [])
 
-        # Longs (Only if price > SMA20)
+        # Longs
         if current_h1["c"] > sma20:
             for sup in supports:
-                if any(c["l"] <= sup * (1 + TOUCH_TOL_UP) and c["l"] >= sup * (1 - TOUCH_TOL_DOWN) for c in block_5m):
-                    for j, c5 in enumerate(block_5m):
-                        prev5 = block_5m[j-1] if j > 0 else None
-                        if is_bullish_confirm(c5, prev5, sup):
-                            calc_sl = sup * (1 - SL_BUFFER_PCT)
-                            if calc_sl >= c5["c"]: continue
-                            above = [r for r in resistances if r > c5["c"]]
-                            calc_tp = min(above) if above else c5["c"] + (c5["c"] - calc_sl) * FALLBACK_RR
-                            if (calc_tp - c5["c"]) / (c5["c"] - calc_sl) >= MIN_RR:
-                                in_trade = True; direction = "long"; entry = c5["c"]; sl = calc_sl; tp = calc_tp
-                                break
-                    if in_trade: break
+                if (current_h1["l"] <= sup * (1 + TOUCH_TOL_UP) and current_h1["l"] >= sup * (1 - TOUCH_TOL_DOWN)):
+                    entry_price = find_entry_in_5m(m5, ts, sup, "long")
+                    if entry_price:
+                        calc_sl = sup * (1 - SL_BUFFER_PCT)
+                        if calc_sl >= entry_price: continue
+                        above = [r for r in resistances if r > entry_price]
+                        calc_tp = min(above) if above else entry_price + (entry_price - calc_sl) * FALLBACK_RR
+                        if (calc_tp - entry_price) / (entry_price - calc_sl) >= MIN_RR:
+                            in_trade = True; direction = "long"; entry = entry_price; sl = calc_sl; tp = calc_tp
+                            break
+            if in_trade: continue
 
-        # Shorts (Only if price < SMA20)
-        if not in_trade and current_h1["c"] < sma20:
+        # Shorts
+        if current_h1["c"] < sma20:
             for res in resistances:
-                if any(c["h"] >= res * (1 - TOUCH_TOL_UP) and c["h"] <= res * (1 + TOUCH_TOL_DOWN) for c in block_5m):
-                    for j, c5 in enumerate(block_5m):
-                        prev5 = block_5m[j-1] if j > 0 else None
-                        if is_bearish_confirm(c5, prev5, res):
-                            calc_sl = res * (1 + SL_BUFFER_PCT)
-                            if calc_sl <= c5["c"]: continue
-                            below = [s for s in supports if s < c5["c"]]
-                            calc_tp = max(below) if below else c5["c"] - (calc_sl - c5["c"]) * FALLBACK_RR
-                            if (c5["c"] - calc_tp) / (calc_sl - c5["c"]) >= MIN_RR:
-                                in_trade = True; direction = "short"; entry = c5["c"]; sl = calc_sl; tp = calc_tp
-                                break
-                    if in_trade: break
+                if (current_h1["h"] >= res * (1 + TOUCH_TOL_UP) and current_h1["h"] <= res * (1 + TOUCH_TOL_DOWN)):
+                    entry_price = find_entry_in_5m(m5, ts, res, "short")
+                    if entry_price:
+                        calc_sl = res * (1 + SL_BUFFER_PCT)
+                        if calc_sl <= entry_price: continue
+                        below = [s for s in supports if s < entry_price]
+                        calc_tp = max(below) if below else entry_price - (calc_sl - entry_price) * FALLBACK_RR
+                        if (entry_price - calc_tp) / (calc_sl - entry_price) >= MIN_RR:
+                            in_trade = True; direction = "short"; entry = entry_price; sl = calc_sl; tp = calc_tp
+                            break
 
     if in_trade:
         last_price = h1[-1]["c"]
@@ -177,7 +182,7 @@ def run_backtest():
     losses = len([t for t in trades if t["out"] == "SL"])
     total = len(trades)
 
-    print("\n=== BACKTEST RESULTS (ORIGINAL WINNER) ===")
+    print("\n=== BACKTEST RESULTS (TRUE ORIGINAL WINNER) ===")
     print(f"Total Trades: {total}")
     print(f"Wins: {wins} | Losses: {losses}")
     if total > 0:

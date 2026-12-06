@@ -20,7 +20,11 @@ FALLBACK_RR = 3.0
 MIN_RR = 2.5
 MAX_CONFIRM_HOURS = 2
 
-def fetch_tradfi(symbol, kline_type, limit=1000):
+# 4000 HOURS = 166 DAYS OF DATA
+H1_COUNT = 4000
+M5_COUNT = H1_COUNT * 12 + 200
+
+def fetch_tradfi(symbol, kline_type, limit):
     print(f"Fetching {limit} {kline_type} candles...")
     out = []
     end_time = int(time.time())
@@ -73,7 +77,6 @@ def is_bearish_confirm(c, prev, zone):
     return (upper_wick >= body * 0.5 or (prev is not None and c["c"] < prev["l"] and c["o"] >= prev["c"]))
 
 def find_entry_in_5m(m5, start_ts, zone, direction):
-    # Looks up to 2 hours ahead for the trigger
     end_ts = start_ts + MAX_CONFIRM_HOURS * 3600
     prev = None
     for c in m5:
@@ -88,8 +91,8 @@ def find_entry_in_5m(m5, start_ts, zone, direction):
     return None
 
 def run_backtest():
-    h1 = fetch_tradfi(SYMBOL, "1h", 1500)
-    m5 = fetch_tradfi(SYMBOL, "5m", 18000)
+    h1 = fetch_tradfi(SYMBOL, "1h", H1_COUNT)
+    m5 = fetch_tradfi(SYMBOL, "5m", M5_COUNT)
 
     if not h1 or not m5:
         print("Data fetch failed.")

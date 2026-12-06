@@ -20,10 +20,40 @@ FALLBACK_RR = 3.0
 MIN_RR = 2.5
 MAX_CONFIRM_HOURS = 2
 
-# 4000 HOURS = 166 DAYS OF DATA
 H1_COUNT = 4000
 M5_COUNT = H1_COUNT * 12 + 200
 
+# ================= NEWS BLACKOUT =================
+NFP_DATES = [
+    "2024-09-06", "2024-10-04", "2024-11-01", "2024-12-06",
+    "2025-01-03", "2025-02-07", "2025-03-07", "2025-04-04",
+    "2025-05-02", "2025-06-06", "2025-07-04", "2025-08-01",
+    "2025-09-05", "2025-10-03", "2025-11-07", "2025-12-05",
+]
+FOMC_DATES = [
+    "2024-01-31", "2024-03-20", "2024-05-01", "2024-06-12",
+    "2024-07-31", "2024-09-18", "2024-11-07", "2024-12-18",
+    "2025-01-29", "2025-03-19", "2025-05-07", "2025-06-18",
+    "2025-07-30", "2025-09-17", "2025-10-29", "2025-12-10",
+]
+BLACKOUT_SECONDS = 30 * 60
+
+def _build_blackout():
+    s = set()
+    for d in NFP_DATES:
+        dt = datetime.strptime(d, "%Y-%m-%d").replace(hour=13, minute=30, tzinfo=timezone.utc)
+        s.add(int(dt.timestamp()))
+    for d in FOMC_DATES:
+        dt = datetime.strptime(d, "%Y-%m-%d").replace(hour=19, minute=0, tzinfo=timezone.utc)
+        s.add(int(dt.timestamp()))
+    return s
+
+_BLACKOUT = _build_blackout()
+
+def is_news_window(ts):
+    return any(abs(ts - e) <= BLACKOUT_SECONDS for e in _BLACKOUT)
+
+# ================= DATA =================
 def fetch_tradfi(symbol, kline_type, limit):
     print(f"Fetching {limit} {kline_type} candles...")
     out = []
@@ -70,7 +100,7 @@ def is_bullish_confirm(c, prev, zone):
     return (lower_wick >= body * 0.5 or (prev is not None and c["c"] > prev["h"] and c["o"] <= prev["c"]))
 
 def is_bearish_confirm(c, prev, zone):
-    if not (c["h"] >= zone * (1 + TOUCH_TOL_UP) and c["h"] <= zone * (1 + TOUCH_TOL_DOWN)): return False
+    if not (c["h"] >= zone * (1 + TOUCH_TOL_UP) and c["h"] <= zone * (1 - TOUCH_TOL_DOWN)): return False
     if c["c"] >= c["o"]: return False
     body = abs(c["c"] - c["o"])
     upper_wick = c["h"] - max(c["o"], c["c"])
@@ -137,11 +167,11 @@ def run_backtest():
                     in_trade = False
             if in_trade: continue
 
-        # SMA20 Filter
+        # 1. SMA20 Filter
         sma20 = compute_sma(h1[:i], SMA_LEN_1H)
         if sma20 is None: continue
 
-        # Zones
+        # 2. Zones
         h1_window = h1[i - SNR_LOOKBACK:i]
         supports = detect_zones(h1_window, "low")
         resistances = detect_zones(h1_window, "high")
@@ -150,6 +180,9 @@ def run_backtest():
         if current_h1["c"] > sma20:
             for sup in supports:
                 if (current_h1["l"] <= sup * (1 + TOUCH_TOL_UP) and current_h1["l"] >= sup * (1 - TOUCH_TOL_DOWN)):
+                    if is_news_window(ts):
+                        break # Skip entry during news
+                    
                     entry_price = find_entry_in_5m(m5, ts, sup, "long")
                     if entry_price:
                         calc_sl = sup * (1 - SL_BUFFER_PCT)
@@ -165,6 +198,9 @@ def run_backtest():
         if current_h1["c"] < sma20:
             for res in resistances:
                 if (current_h1["h"] >= res * (1 + TOUCH_TOL_UP) and current_h1["h"] <= res * (1 + TOUCH_TOL_DOWN)):
+                    if is_news_window(ts):
+                        break # Skip entry during news
+                        
                     entry_price = find_entry_in_5m(m5, ts, res, "short")
                     if entry_price:
                         calc_sl = res * (1 + SL_BUFFER_PCT)
@@ -185,7 +221,7 @@ def run_backtest():
     losses = len([t for t in trades if t["out"] == "SL"])
     total = len(trades)
 
-    print("\n=== BACKTEST RESULTS (TRUE ORIGINAL WINNER) ===")
+    print("\n=== BACKTEST RESULTS (NEWS BLACKOUT INCLUDED) ===")
     print(f"Total Trades: {total}")
     print(f"Wins: {wins} | Losses: {losses}")
     if total > 0:

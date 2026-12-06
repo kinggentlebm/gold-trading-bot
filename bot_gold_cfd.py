@@ -1,7 +1,6 @@
 """
 King's Strategy — XAUUSD + XAGUSD CFD Sniper Bot (Gate.io TradFi)
-One position at a time. First pair to signal wins.
-Partial TP + Trailing SL + Heartbeat + Chart on entry + diagnostics
+One position. Partial TP + Trailing SL + Heartbeat with chart + Chart on entry
 """
 
 import json, os, time, requests
@@ -336,11 +335,14 @@ def main():
     pos = state["position"]
     print(f"Open: {pos['pair'] if pos else 'NONE'}")
 
-    # --- DETAILED DAILY HEARTBEAT ---
+    # --- DETAILED DAILY HEARTBEAT (with chart if position open) ---
     last_hb = state.get("last_heartbeat", 0)
     now = time.time()
     if now - last_hb > 86400:
         pos_status = "No open trades."
+        chart_candles = None
+        chart_pos = None
+
         if state["position"] is not None:
             p = state["position"]
             pair = p["pair"]
@@ -360,15 +362,42 @@ def main():
             except:
                 pos_status = f"*Open Trade:* {pair} {direction} (Fetch failed)\n"
 
+        # Fetch 1H candles for trend + chart
         try:
             ref_pair = pos["pair"] if pos else PAIRS[0]
             h1_ref = fetch_klines(ref_pair, "1h", 150)
             trend_str = get_1h_trend(h1_ref)
+            if state["position"] is not None:
+                chart_candles = h1_ref
+                chart_pos = state["position"]
         except:
             trend_str = "N/A"
 
-        tg(f"💓 *Gold Bot Heartbeat*\nStatus: Scanning XAUUSD & XAGUSD.\n"
-           f"1H Trend: {trend_str}\n{pos_status}Time: {ts_now()}")
+        heartbeat_text = (f"💓 *Gold Bot Heartbeat*\n"
+                          f"Status: Scanning XAUUSD & XAGUSD.\n"
+                          f"1H Trend: {trend_str}\n{pos_status}Time: {ts_now()}")
+
+        if chart_candles is not None and chart_pos is not None:
+            p = chart_pos
+            tp_line = p["tp"] if p.get("tp") else None
+            try:
+                chart_path = build_chart(
+                    chart_candles,
+                    title=f"{p['pair']} — {p['dir'].upper()} Heartbeat (1H)",
+                    lines=[
+                        (p["entry"], "blue", f"Entry {p['entry']:.2f}", "--"),
+                        (p["sl"], "red", f"SL {p['sl']:.2f}", "--"),
+                        (tp_line, "green",
+                         f"TP {tp_line:.2f}" if tp_line else "TP: Trailing", "--"),
+                    ],
+                )
+                tg_photo(heartbeat_text, chart_path)
+            except Exception as e:
+                print(f"heartbeat chart failed: {e}")
+                tg(heartbeat_text)
+        else:
+            tg(heartbeat_text)
+
         state["last_heartbeat"] = now
         save_state(state)
     # -----------------------

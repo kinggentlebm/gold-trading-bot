@@ -8,11 +8,11 @@ STARTING_CAPITAL = 10.0
 FEE_RATE = 0.001
 
 # KING'S RULES: Patterns on 1H, Trigger on 5m
-SMA_LEN_1H = 20      # 1H Trend Filter (Macro)
-SNR_LOOKBACK = 100   # 1H Lookback for patterns
+SMA_LEN_1H = 20      
+SNR_LOOKBACK = 100   
 SNR_SWING_WIN = 3
 SNR_CLUSTER_TOL = 0.005
-SNR_MIN_TOUCHES = 2  # Double Top / Double Bottom
+SNR_MIN_TOUCHES = 2  
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
 SL_BUFFER_PCT = 0.001
@@ -50,7 +50,6 @@ def is_news_window(ts):
     return any(abs(ts - e) <= BLACKOUT_SECONDS for e in _BLACKOUT)
 
 def fetch_tradfi(symbol, kline_type, limit=1000):
-    print(f"Fetching {limit} {kline_type} candles...")
     out = []
     end_time = int(time.time())
     while len(out) < limit:
@@ -70,6 +69,7 @@ def compute_sma(candles, n):
     if len(candles) < n: return None
     return sum(c["c"] for c in candles[-n:]) / n
 
+# --- PATTERN 1: DOUBLE TOP/BOTTOM ---
 def detect_zones(candles, side):
     key = "l" if side == "low" else "h"
     vals = [c[key] for c in candles]
@@ -85,8 +85,45 @@ def detect_zones(candles, side):
     for s in swings:
         if clusters and abs(s - clusters[-1][-1]) / clusters[-1][-1] <= SNR_CLUSTER_TOL: clusters[-1].append(s)
         else: clusters.append([s])
-    # KING'S RULE: Double Top / Double Bottom (2 touches)
-    return [sum(c)/len(c) for c in clusters if len(c) == SNR_MIN_TOUCHES]
+    return [sum(c)/len(c) for c in clusters if len(c) == 2]
+
+# --- PATTERN 2: HEAD & SHOULDERS ---
+def detect_head_shoulders(candles):
+    # Find swing highs
+    highs = [c["h"] for c in candles]
+    w = SNR_SWING_WIN
+    peaks = []
+    for i in range(w, len(highs) - w):
+        if highs[i] == max(highs[i-w:i+w+1]):
+            peaks.append((i, highs[i]))
+    
+    if len(peaks) < 3: return False, 0
+    # Last 3 peaks
+    p1, p2, p3 = peaks[-3], peaks[-2], peaks[-1]
+    # H&S: Head is highest, shoulders are roughly equal
+    if p2[1] > p1[1] and p2[1] > p3[1]:
+        shoulder_diff = abs(p1[1] - p3[1]) / p1[1]
+        if shoulder_diff < 0.01: # Shoulders within 1%
+            return True, p1[1] # Return true and neckline (approx left shoulder)
+    return False, 0
+
+# --- PATTERN 3: TRENDLINE ---
+def detect_trendline_low(candles):
+    lows = [c["l"] for c in candles]
+    w = SNR_SWING_WIN
+    troughs = []
+    for i in range(w, len(lows) - w):
+        if lows[i] == min(lows[i-w:i+w+1]):
+            troughs.append((i, lows[i]))
+    if len(troughs) < 3: return False, 0
+    t1, t2, t3 = troughs[-3], troughs[-2], troughs[-1]
+    # Check slope is pointing up
+    if t2[1] > t1[1] and t3[1] > t2[1]:
+        # Simple linear projection for next expected low
+        slope = (t3[1] - t2[1]) / (t3[0] - t2[0])
+        expected_low = t3[1] + slope * (len(candles) - t3[0])
+        return True, expected_low
+    return False, 0
 
 def is_bullish_confirm(c, prev, zone):
     if not (c["l"] <= zone * (1 + TOUCH_TOL_UP) and c["l"] >= zone * (1 - TOUCH_TOL_DOWN)): return False
@@ -103,14 +140,9 @@ def is_bearish_confirm(c, prev, zone):
     return (upper_wick >= body * 0.5 or (prev is not None and c["c"] < prev["l"] and c["o"] >= prev["c"]))
 
 def run_backtest():
+    print("Fetching data...")
     h1 = fetch_tradfi(SYMBOL, "1h", 4000)
     m5 = fetch_tradfi(SYMBOL, "5m", 48000)
-
-    if not h1 or not m5:
-        print("Data fetch failed.")
-        return
-
-    print(f"Period: {datetime.fromtimestamp(h1[0]['t'], tz=timezone.utc).strftime('%Y-%m-%d')} to {datetime.fromtimestamp(h1[-1]['t'], tz=timezone.utc).strftime('%Y-%m-%d')}")
 
     capital = STARTING_CAPITAL
     in_trade = False
@@ -129,97 +161,98 @@ def run_backtest():
                 if current_h1["l"] <= sl:
                     loss_pct = ((sl - entry) / entry) * 100
                     capital *= (1 + (loss_pct/100) - (2*FEE_RATE))
-                    trades.append({"out": "SL", "pnl": loss_pct - (2*FEE_RATE*100)})
+                    trades.append({"out": "SL"})
                     in_trade = False
                 elif current_h1["h"] >= tp:
                     gain_pct = ((tp - entry) / entry) * 100
                     capital *= (1 + (gain_pct/100) - (2*FEE_RATE))
-                    trades.append({"out": "TP", "pnl": gain_pct - (2*FEE_RATE*100)})
+                    trades.append({"out": "TP"})
                     in_trade = False
             elif direction == "short":
                 if current_h1["h"] >= sl:
                     loss_pct = ((entry - sl) / entry) * 100
                     capital *= (1 + (loss_pct/100) - (2*FEE_RATE))
-                    trades.append({"out": "SL", "pnl": loss_pct - (2*FEE_RATE*100)})
+                    trades.append({"out": "SL"})
                     in_trade = False
                 elif current_h1["l"] <= tp:
                     gain_pct = ((entry - tp) / entry) * 100
                     capital *= (1 + (gain_pct/100) - (2*FEE_RATE))
-                    trades.append({"out": "TP", "pnl": gain_pct - (2*FEE_RATE*100)})
+                    trades.append({"out": "TP"})
                     in_trade = False
             if in_trade: continue
 
-        if is_news_window(ts):
-            continue
+        if is_news_window(ts): continue
 
-        # 1. Get 1H Trend (Macro)
         sma20 = compute_sma(h1[:i], SMA_LEN_1H)
         if sma20 is None: continue
 
-        # 2. Map 1H Patterns (Double Tops/Bottoms)
         h1_window = h1[i - SNR_LOOKBACK:i]
         supports = detect_zones(h1_window, "low")
         resistances = detect_zones(h1_window, "high")
-
+        
         block_5m = [c for c in m5 if c["t"] >= ts and c["t"] < ts + 3600]
 
-        # Longs (Double Bottom + 1H Uptrend)
+        # --- LONGS ---
         if current_h1["c"] > sma20:
+            # Check Double Bottom
             for sup in supports:
                 if any(c["l"] <= sup * (1 + TOUCH_TOL_UP) and c["l"] >= sup * (1 - TOUCH_TOL_DOWN) for c in block_5m):
                     for j, c5 in enumerate(block_5m):
-                        prev5 = block_5m[j-1] if j > 0 else None
-                        if is_bullish_confirm(c5, prev5, sup):
-                            entry = c5["c"]
-                            sl = sup * (1 - SL_BUFFER_PCT)
-                            if sl >= entry: continue
-                            
+                        if is_bullish_confirm(c5, block_5m[j-1] if j>0 else None, sup):
+                            entry, sl = c5["c"], sup * (1 - SL_BUFFER_PCT)
                             above = [r for r in resistances if r > entry]
                             tp = min(above) if above else entry + (FIXED_TP_PIPS * 0.10)
-                            
-                            rr = (tp - entry) / (entry - sl)
-                            if rr < MIN_RR: continue
-                                
-                            in_trade = True; direction = "long"
-                            break
+                            if sl < entry and (tp-entry)/(entry-sl) >= MIN_RR:
+                                in_trade = True; direction = "long"; break
+                    if in_trade: break
+            
+            # Check Trendline
+            if not in_trade:
+                has_trend, tl_val = detect_trendline_low(h1_window)
+                if has_trend and any(c["l"] <= tl_val * (1 + TOUCH_TOL_UP) for c in block_5m):
+                    for j, c5 in enumerate(block_5m):
+                        if is_bullish_confirm(c5, block_5m[j-1] if j>0 else None, tl_val):
+                            entry, sl = c5["c"], tl_val * (1 - SL_BUFFER_PCT)
+                            above = [r for r in resistances if r > entry]
+                            tp = min(above) if above else entry + (FIXED_TP_PIPS * 0.10)
+                            if sl < entry and (tp-entry)/(entry-sl) >= MIN_RR:
+                                in_trade = True; direction = "long"; break
                     if in_trade: break
 
-        # Shorts (Double Top + 1H Downtrend)
+        # --- SHORTS ---
         if not in_trade and current_h1["c"] < sma20:
+            # Check Double Top
             for res in resistances:
                 if any(c["h"] >= res * (1 - TOUCH_TOL_DOWN) and c["h"] <= res * (1 + TOUCH_TOL_UP) for c in block_5m):
                     for j, c5 in enumerate(block_5m):
-                        prev5 = block_5m[j-1] if j > 0 else None
-                        if is_bearish_confirm(c5, prev5, res):
-                            entry = c5["c"]
-                            sl = res * (1 + SL_BUFFER_PCT)
-                            if sl <= entry: continue
-                            
+                        if is_bearish_confirm(c5, block_5m[j-1] if j>0 else None, res):
+                            entry, sl = c5["c"], res * (1 + SL_BUFFER_PCT)
                             below = [s for s in supports if s < entry]
                             tp = max(below) if below else entry - (FIXED_TP_PIPS * 0.10)
-                            
-                            rr = (entry - tp) / (sl - entry)
-                            if rr < MIN_RR: continue
-                                
-                            in_trade = True; direction = "short"
-                            break
+                            if sl > entry and (entry-tp)/(sl-entry) >= MIN_RR:
+                                in_trade = True; direction = "short"; break
                     if in_trade: break
-
-    if in_trade:
-        last_price = h1[-1]["c"]
-        pnl = ((last_price - entry) / entry * 100) if direction == "long" else ((entry - last_price) / entry * 100)
-        capital *= (1 + (pnl/100) - (2*FEE_RATE))
-        trades.append({"out": "END", "pnl": pnl - (2*FEE_RATE*100)})
+            
+            # Check Head & Shoulders
+            if not in_trade:
+                has_hs, neckline = detect_head_shoulders(h1_window)
+                if has_hs and any(c["h"] >= neckline * (1 - TOUCH_TOL_DOWN) for c in block_5m):
+                    for j, c5 in enumerate(block_5m):
+                        if is_bearish_confirm(c5, block_5m[j-1] if j>0 else None, neckline):
+                            entry, sl = c5["c"], neckline * (1 + SL_BUFFER_PCT)
+                            below = [s for s in supports if s < entry]
+                            tp = max(below) if below else entry - (FIXED_TP_PIPS * 0.10)
+                            if sl > entry and (entry-tp)/(sl-entry) >= MIN_RR:
+                                in_trade = True; direction = "short"; break
+                    if in_trade: break
 
     wins = len([t for t in trades if t["out"] == "TP"])
     losses = len([t for t in trades if t["out"] == "SL"])
-    total = len(trades)
-
-    print("\n=== BACKTEST RESULTS (1H PATTERNS + 5M ENTRY) ===")
-    print(f"Total Trades: {total}")
+    
+    print("\n=== BACKTEST RESULTS (DT/DB + TRENDLINE + H&S) ===")
+    print(f"Total Trades: {len(trades)}")
     print(f"Wins: {wins} | Losses: {losses}")
-    if total > 0:
-        print(f"Win Rate: {(wins/total)*100:.2f}%")
+    if len(trades) > 0: print(f"Win Rate: {(wins/len(trades))*100:.2f}%")
     print(f"Final Balance: ${capital:.2f}")
     print(f"Net Profit: {((capital - STARTING_CAPITAL) / STARTING_CAPITAL) * 100:.2f}%")
 

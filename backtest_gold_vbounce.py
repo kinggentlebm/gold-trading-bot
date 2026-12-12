@@ -7,8 +7,9 @@ REST = "https://api.gateio.ws/api/v4"
 STARTING_CAPITAL = 10.0
 FEE_RATE = 0.001
 
-# King's Pattern Rules
-SNR_LOOKBACK = 100
+# KING'S RULES: Patterns on 1H, Trigger on 5m
+SMA_LEN_1H = 20      # 1H Trend Filter (Macro)
+SNR_LOOKBACK = 100   # 1H Lookback for patterns
 SNR_SWING_WIN = 3
 SNR_CLUSTER_TOL = 0.005
 SNR_MIN_TOUCHES = 2  # Double Top / Double Bottom
@@ -16,7 +17,7 @@ TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
 SL_BUFFER_PCT = 0.001
 FIXED_TP_PIPS = 30    
-MIN_RR = 2.0 # Minimum Risk-to-Reward ratio (1:2)
+MIN_RR = 2.0 
 
 # News Blackout
 NFP_DATES = [
@@ -65,6 +66,10 @@ def fetch_tradfi(symbol, kline_type, limit=1000):
         time.sleep(0.1)
     return out
 
+def compute_sma(candles, n):
+    if len(candles) < n: return None
+    return sum(c["c"] for c in candles[-n:]) / n
+
 def detect_zones(candles, side):
     key = "l" if side == "low" else "h"
     vals = [c[key] for c in candles]
@@ -80,6 +85,7 @@ def detect_zones(candles, side):
     for s in swings:
         if clusters and abs(s - clusters[-1][-1]) / clusters[-1][-1] <= SNR_CLUSTER_TOL: clusters[-1].append(s)
         else: clusters.append([s])
+    # KING'S RULE: Double Top / Double Bottom (2 touches)
     return [sum(c)/len(c) for c in clusters if len(c) == SNR_MIN_TOUCHES]
 
 def is_bullish_confirm(c, prev, zone):
@@ -90,7 +96,6 @@ def is_bullish_confirm(c, prev, zone):
     return (lower_wick >= body * 0.5 or (prev is not None and c["c"] > prev["h"] and c["o"] <= prev["c"]))
 
 def is_bearish_confirm(c, prev, zone):
-    # FIXED BUG: Correctly checks if high touches the zone
     if not (c["h"] >= zone * (1 - TOUCH_TOL_DOWN) and c["h"] <= zone * (1 + TOUCH_TOL_UP)): return False
     if c["c"] >= c["o"]: return False
     body = abs(c["c"] - c["o"])
@@ -147,34 +152,40 @@ def run_backtest():
         if is_news_window(ts):
             continue
 
+        # 1. Get 1H Trend (Macro)
+        sma20 = compute_sma(h1[:i], SMA_LEN_1H)
+        if sma20 is None: continue
+
+        # 2. Map 1H Patterns (Double Tops/Bottoms)
         h1_window = h1[i - SNR_LOOKBACK:i]
         supports = detect_zones(h1_window, "low")
         resistances = detect_zones(h1_window, "high")
 
         block_5m = [c for c in m5 if c["t"] >= ts and c["t"] < ts + 3600]
 
-        # Longs (Double Bottom)
-        for sup in supports:
-            if any(c["l"] <= sup * (1 + TOUCH_TOL_UP) and c["l"] >= sup * (1 - TOUCH_TOL_DOWN) for c in block_5m):
-                for j, c5 in enumerate(block_5m):
-                    prev5 = block_5m[j-1] if j > 0 else None
-                    if is_bullish_confirm(c5, prev5, sup):
-                        entry = c5["c"]
-                        sl = sup * (1 - SL_BUFFER_PCT)
-                        if sl >= entry: continue
-                        
-                        above = [r for r in resistances if r > entry]
-                        tp = min(above) if above else entry + (FIXED_TP_PIPS * 0.10)
-                        
-                        rr = (tp - entry) / (entry - sl)
-                        if rr < MIN_RR: continue
+        # Longs (Double Bottom + 1H Uptrend)
+        if current_h1["c"] > sma20:
+            for sup in supports:
+                if any(c["l"] <= sup * (1 + TOUCH_TOL_UP) and c["l"] >= sup * (1 - TOUCH_TOL_DOWN) for c in block_5m):
+                    for j, c5 in enumerate(block_5m):
+                        prev5 = block_5m[j-1] if j > 0 else None
+                        if is_bullish_confirm(c5, prev5, sup):
+                            entry = c5["c"]
+                            sl = sup * (1 - SL_BUFFER_PCT)
+                            if sl >= entry: continue
                             
-                        in_trade = True; direction = "long"
-                        break
-                if in_trade: break
+                            above = [r for r in resistances if r > entry]
+                            tp = min(above) if above else entry + (FIXED_TP_PIPS * 0.10)
+                            
+                            rr = (tp - entry) / (entry - sl)
+                            if rr < MIN_RR: continue
+                                
+                            in_trade = True; direction = "long"
+                            break
+                    if in_trade: break
 
-        # Shorts (Double Top) - NOW WITH THE BUG FIXED
-        if not in_trade:
+        # Shorts (Double Top + 1H Downtrend)
+        if not in_trade and current_h1["c"] < sma20:
             for res in resistances:
                 if any(c["h"] >= res * (1 - TOUCH_TOL_DOWN) and c["h"] <= res * (1 + TOUCH_TOL_UP) for c in block_5m):
                     for j, c5 in enumerate(block_5m):
@@ -204,7 +215,7 @@ def run_backtest():
     losses = len([t for t in trades if t["out"] == "SL"])
     total = len(trades)
 
-    print("\n=== BACKTEST RESULTS (PATTERN + MIN_RR 2.0) ===")
+    print("\n=== BACKTEST RESULTS (1H PATTERNS + 5M ENTRY) ===")
     print(f"Total Trades: {total}")
     print(f"Wins: {wins} | Losses: {losses}")
     if total > 0:

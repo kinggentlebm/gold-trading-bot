@@ -7,16 +7,15 @@ REST = "https://api.gateio.ws/api/v4"
 STARTING_CAPITAL = 10.0
 FEE_RATE = 0.001
 
-# The King's Scalper Rules (No Martingale)
-SMA_LEN_1H = 20 # We keep this out of entry, but use for trend context
+# King's Pattern Rules
 SNR_LOOKBACK = 100
 SNR_SWING_WIN = 3
 SNR_CLUSTER_TOL = 0.005
-SNR_MIN_TOUCHES = 2
+SNR_MIN_TOUCHES = 2  # Double Top / Double Bottom requirement
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
-SL_BUFFER_PCT = 0.001 # Stop Loss just below the zone
-FIXED_TP_PIPS = 30    # If no next resistance, aim for 30 pips (approx $3.00 on Gold)
+SL_BUFFER_PCT = 0.001
+FIXED_TP_PIPS = 30    # 30 pips = approx $3.00 on Gold
 
 # News Blackout
 NFP_DATES = [
@@ -80,15 +79,22 @@ def detect_zones(candles, side):
     for s in swings:
         if clusters and abs(s - clusters[-1][-1]) / clusters[-1][-1] <= SNR_CLUSTER_TOL: clusters[-1].append(s)
         else: clusters.append([s])
-    return [sum(c)/len(c) for c in clusters if len(c) >= SNR_MIN_TOUCHES]
+    # KING'S RULE: Only return zones with exactly 2 touches (Double Top/Bottom)
+    return [sum(c)/len(c) for c in clusters if len(c) == SNR_MIN_TOUCHES]
 
 def is_bullish_confirm(c, prev, zone):
-    # 5m candlestick trigger (Engulfing or Pin bar)
     if not (c["l"] <= zone * (1 + TOUCH_TOL_UP) and c["l"] >= zone * (1 - TOUCH_TOL_DOWN)): return False
     if c["c"] <= c["o"]: return False
     body = abs(c["c"] - c["o"])
     lower_wick = min(c["o"], c["c"]) - c["l"]
     return (lower_wick >= body * 0.5 or (prev is not None and c["c"] > prev["h"] and c["o"] <= prev["c"]))
+
+def is_bearish_confirm(c, prev, zone):
+    if not (c["h"] >= zone * (1 + TOUCH_TOL_UP) and c["h"] <= zone * (1 + TOUCH_TOL_DOWN)): return False
+    if c["c"] >= c["o"]: return False
+    body = abs(c["c"] - c["o"])
+    upper_wick = c["h"] - max(c["o"], c["c"])
+    return (upper_wick >= body * 0.5 or (prev is not None and c["c"] < prev["l"] and c["o"] >= prev["c"]))
 
 def run_backtest():
     h1 = fetch_tradfi(SYMBOL, "1h", 4000)
@@ -102,7 +108,7 @@ def run_backtest():
 
     capital = STARTING_CAPITAL
     in_trade = False
-    direction = "long"
+    direction = None
     entry = 0
     sl = 0
     tp = 0
@@ -112,7 +118,7 @@ def run_backtest():
         current_h1 = h1[i]
         ts = current_h1["t"]
 
-        # Manage Trade (Only 1 position, no layers)
+        # Manage Trade
         if in_trade:
             if direction == "long":
                 if current_h1["l"] <= sl:
@@ -125,19 +131,30 @@ def run_backtest():
                     capital *= (1 + (gain_pct/100) - (2*FEE_RATE))
                     trades.append({"out": "TP", "pnl": gain_pct - (2*FEE_RATE*100)})
                     in_trade = False
+            elif direction == "short":
+                if current_h1["h"] >= sl:
+                    loss_pct = ((entry - sl) / entry) * 100
+                    capital *= (1 + (loss_pct/100) - (2*FEE_RATE))
+                    trades.append({"out": "SL", "pnl": loss_pct - (2*FEE_RATE*100)})
+                    in_trade = False
+                elif current_h1["l"] <= tp:
+                    gain_pct = ((entry - tp) / entry) * 100
+                    capital *= (1 + (gain_pct/100) - (2*FEE_RATE))
+                    trades.append({"out": "TP", "pnl": gain_pct - (2*FEE_RATE*100)})
+                    in_trade = False
             if in_trade: continue
 
         if is_news_window(ts):
             continue
 
-        # Map 1H Zones
+        # Map Zones (Only Double Tops/Bottoms)
         h1_window = h1[i - SNR_LOOKBACK:i]
         supports = detect_zones(h1_window, "low")
         resistances = detect_zones(h1_window, "high")
 
-        # Look for 5m entry inside this 1H block
         block_5m = [c for c in m5 if c["t"] >= ts and c["t"] < ts + 3600]
-        
+
+        # Check for Double Bottoms (BUY)
         for sup in supports:
             if any(c["l"] <= sup * (1 + TOUCH_TOL_UP) and c["l"] >= sup * (1 - TOUCH_TOL_DOWN) for c in block_5m):
                 for j, c5 in enumerate(block_5m):
@@ -146,22 +163,31 @@ def run_backtest():
                         entry = c5["c"]
                         sl = sup * (1 - SL_BUFFER_PCT)
                         if sl >= entry: continue
-                        
-                        # TP: Next 1H Resistance OR Fixed 30 Pips
                         above = [r for r in resistances if r > entry]
-                        if above:
-                            tp = min(above)
-                        else:
-                            tp = entry + (FIXED_TP_PIPS * 0.10) # $1 move = 10 pips on Gold. So 30 pips = $3.00
-                        
-                        in_trade = True
-                        direction = "long"
+                        tp = min(above) if above else entry + (FIXED_TP_PIPS * 0.10)
+                        in_trade = True; direction = "long"
                         break
                 if in_trade: break
 
+        # Check for Double Tops (SELL)
+        if not in_trade:
+            for res in resistances:
+                if any(c["h"] >= res * (1 - TOUCH_TOL_UP) and c["h"] <= res * (1 + TOUCH_TOL_DOWN) for c in block_5m):
+                    for j, c5 in enumerate(block_5m):
+                        prev5 = block_5m[j-1] if j > 0 else None
+                        if is_bearish_confirm(c5, prev5, res):
+                            entry = c5["c"]
+                            sl = res * (1 + SL_BUFFER_PCT)
+                            if sl <= entry: continue
+                            below = [s for s in supports if s < entry]
+                            tp = max(below) if below else entry - (FIXED_TP_PIPS * 0.10)
+                            in_trade = True; direction = "short"
+                            break
+                    if in_trade: break
+
     if in_trade:
         last_price = h1[-1]["c"]
-        pnl = ((last_price - entry) / entry * 100)
+        pnl = ((last_price - entry) / entry * 100) if direction == "long" else ((entry - last_price) / entry * 100)
         capital *= (1 + (pnl/100) - (2*FEE_RATE))
         trades.append({"out": "END", "pnl": pnl - (2*FEE_RATE*100)})
 
@@ -169,7 +195,7 @@ def run_backtest():
     losses = len([t for t in trades if t["out"] == "SL"])
     total = len(trades)
 
-    print("\n=== BACKTEST RESULTS (PURE KING'S SCALPER) ===")
+    print("\n=== BACKTEST RESULTS (DOUBLE TOP / BOTTOM) ===")
     print(f"Total Trades: {total}")
     print(f"Wins: {wins} | Losses: {losses}")
     if total > 0:

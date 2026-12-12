@@ -11,11 +11,12 @@ FEE_RATE = 0.001
 SNR_LOOKBACK = 100
 SNR_SWING_WIN = 3
 SNR_CLUSTER_TOL = 0.005
-SNR_MIN_TOUCHES = 2  # Double Top / Double Bottom requirement
+SNR_MIN_TOUCHES = 2  # Double Top / Double Bottom
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
 SL_BUFFER_PCT = 0.001
-FIXED_TP_PIPS = 30    # 30 pips = approx $3.00 on Gold
+FIXED_TP_PIPS = 30    
+MIN_RR = 2.0 # Minimum Risk-to-Reward ratio (1:2)
 
 # News Blackout
 NFP_DATES = [
@@ -79,7 +80,6 @@ def detect_zones(candles, side):
     for s in swings:
         if clusters and abs(s - clusters[-1][-1]) / clusters[-1][-1] <= SNR_CLUSTER_TOL: clusters[-1].append(s)
         else: clusters.append([s])
-    # KING'S RULE: Only return zones with exactly 2 touches (Double Top/Bottom)
     return [sum(c)/len(c) for c in clusters if len(c) == SNR_MIN_TOUCHES]
 
 def is_bullish_confirm(c, prev, zone):
@@ -90,7 +90,8 @@ def is_bullish_confirm(c, prev, zone):
     return (lower_wick >= body * 0.5 or (prev is not None and c["c"] > prev["h"] and c["o"] <= prev["c"]))
 
 def is_bearish_confirm(c, prev, zone):
-    if not (c["h"] >= zone * (1 + TOUCH_TOL_UP) and c["h"] <= zone * (1 + TOUCH_TOL_DOWN)): return False
+    # FIXED BUG: Correctly checks if high touches the zone
+    if not (c["h"] >= zone * (1 - TOUCH_TOL_DOWN) and c["h"] <= zone * (1 + TOUCH_TOL_UP)): return False
     if c["c"] >= c["o"]: return False
     body = abs(c["c"] - c["o"])
     upper_wick = c["h"] - max(c["o"], c["c"])
@@ -118,7 +119,6 @@ def run_backtest():
         current_h1 = h1[i]
         ts = current_h1["t"]
 
-        # Manage Trade
         if in_trade:
             if direction == "long":
                 if current_h1["l"] <= sl:
@@ -147,14 +147,13 @@ def run_backtest():
         if is_news_window(ts):
             continue
 
-        # Map Zones (Only Double Tops/Bottoms)
         h1_window = h1[i - SNR_LOOKBACK:i]
         supports = detect_zones(h1_window, "low")
         resistances = detect_zones(h1_window, "high")
 
         block_5m = [c for c in m5 if c["t"] >= ts and c["t"] < ts + 3600]
 
-        # Check for Double Bottoms (BUY)
+        # Longs (Double Bottom)
         for sup in supports:
             if any(c["l"] <= sup * (1 + TOUCH_TOL_UP) and c["l"] >= sup * (1 - TOUCH_TOL_DOWN) for c in block_5m):
                 for j, c5 in enumerate(block_5m):
@@ -163,24 +162,34 @@ def run_backtest():
                         entry = c5["c"]
                         sl = sup * (1 - SL_BUFFER_PCT)
                         if sl >= entry: continue
+                        
                         above = [r for r in resistances if r > entry]
                         tp = min(above) if above else entry + (FIXED_TP_PIPS * 0.10)
+                        
+                        rr = (tp - entry) / (entry - sl)
+                        if rr < MIN_RR: continue
+                            
                         in_trade = True; direction = "long"
                         break
                 if in_trade: break
 
-        # Check for Double Tops (SELL)
+        # Shorts (Double Top) - NOW WITH THE BUG FIXED
         if not in_trade:
             for res in resistances:
-                if any(c["h"] >= res * (1 - TOUCH_TOL_UP) and c["h"] <= res * (1 + TOUCH_TOL_DOWN) for c in block_5m):
+                if any(c["h"] >= res * (1 - TOUCH_TOL_DOWN) and c["h"] <= res * (1 + TOUCH_TOL_UP) for c in block_5m):
                     for j, c5 in enumerate(block_5m):
                         prev5 = block_5m[j-1] if j > 0 else None
                         if is_bearish_confirm(c5, prev5, res):
                             entry = c5["c"]
                             sl = res * (1 + SL_BUFFER_PCT)
                             if sl <= entry: continue
+                            
                             below = [s for s in supports if s < entry]
                             tp = max(below) if below else entry - (FIXED_TP_PIPS * 0.10)
+                            
+                            rr = (entry - tp) / (sl - entry)
+                            if rr < MIN_RR: continue
+                                
                             in_trade = True; direction = "short"
                             break
                     if in_trade: break
@@ -195,7 +204,7 @@ def run_backtest():
     losses = len([t for t in trades if t["out"] == "SL"])
     total = len(trades)
 
-    print("\n=== BACKTEST RESULTS (DOUBLE TOP / BOTTOM) ===")
+    print("\n=== BACKTEST RESULTS (PATTERN + MIN_RR 2.0) ===")
     print(f"Total Trades: {total}")
     print(f"Wins: {wins} | Losses: {losses}")
     if total > 0:

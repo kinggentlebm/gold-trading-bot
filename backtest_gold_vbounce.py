@@ -5,9 +5,8 @@ from datetime import datetime, timezone
 SYMBOL = "XAUUSD"
 REST = "https://api.gateio.ws/api/v4"
 STARTING_CAPITAL = 10.0
-FEE_RATE = 0.001
+FEE_RATE = 0.0002  # FIXED: 0.02% per side (realistic CFD fee)
 
-# KING'S RULES: Patterns on 1H, Trigger on 5m
 SMA_LEN_1H = 20      
 SNR_LOOKBACK = 100   
 SNR_SWING_WIN = 3
@@ -16,12 +15,10 @@ SNR_MIN_TOUCHES = 2
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
 
-# FIXED PIP SCALPING TARGETS
 TP_PIPS = 30
 SL_PIPS = 15
-PIP_VALUE = 0.10 # 1 pip on Gold is $0.10
+PIP_VALUE = 0.10
 
-# News Blackout
 NFP_DATES = [
     "2024-09-06", "2024-10-04", "2024-11-01", "2024-12-06",
     "2025-01-03", "2025-02-07", "2025-03-07", "2025-04-04",
@@ -114,35 +111,11 @@ def run_backtest():
     sl = 0
     tp = 0
     trades = []
+    last_trade_ts = 0
 
     for i in range(SNR_LOOKBACK, len(h1)):
         current_h1 = h1[i]
         ts = current_h1["t"]
-
-        if in_trade:
-            if direction == "long":
-                if current_h1["l"] <= sl:
-                    loss_pct = ((sl - entry) / entry) * 100
-                    capital *= (1 + (loss_pct/100) - (2*FEE_RATE))
-                    trades.append({"out": "SL"})
-                    in_trade = False
-                elif current_h1["h"] >= tp:
-                    gain_pct = ((tp - entry) / entry) * 100
-                    capital *= (1 + (gain_pct/100) - (2*FEE_RATE))
-                    trades.append({"out": "TP"})
-                    in_trade = False
-            elif direction == "short":
-                if current_h1["h"] >= sl:
-                    loss_pct = ((entry - sl) / entry) * 100
-                    capital *= (1 + (loss_pct/100) - (2*FEE_RATE))
-                    trades.append({"out": "SL"})
-                    in_trade = False
-                elif current_h1["l"] <= tp:
-                    gain_pct = ((entry - tp) / entry) * 100
-                    capital *= (1 + (gain_pct/100) - (2*FEE_RATE))
-                    trades.append({"out": "TP"})
-                    in_trade = False
-            if in_trade: continue
 
         if is_news_window(ts): continue
 
@@ -155,6 +128,44 @@ def run_backtest():
         
         block_5m = [c for c in m5 if c["t"] >= ts and c["t"] < ts + 3600]
 
+        # Check trade management on 5m candles sequentially
+        if in_trade:
+            for c5 in block_5m:
+                if direction == "long":
+                    if c5["l"] <= sl:
+                        loss_pct = ((sl - entry) / entry) * 100
+                        capital *= (1 + (loss_pct/100) - (2*FEE_RATE))
+                        trades.append({"out": "SL"})
+                        in_trade = False
+                        break
+                    elif c5["h"] >= tp:
+                        gain_pct = ((tp - entry) / entry) * 100
+                        capital *= (1 + (gain_pct/100) - (2*FEE_RATE))
+                        trades.append({"out": "TP"})
+                        in_trade = False
+                        break
+                elif direction == "short":
+                    if c5["h"] >= sl:
+                        loss_pct = ((entry - sl) / entry) * 100
+                        capital *= (1 + (loss_pct/100) - (2*FEE_RATE))
+                        trades.append({"out": "SL"})
+                        in_trade = False
+                        break
+                    elif c5["l"] <= tp:
+                        gain_pct = ((entry - tp) / entry) * 100
+                        capital *= (1 + (gain_pct/100) - (2*FEE_RATE))
+                        trades.append({"out": "TP"})
+                        in_trade = False
+                        break
+            if in_trade: continue
+            # If just closed, don't open another in same hour
+            last_trade_ts = ts
+            continue
+
+        # Cooldown: only 1 trade per 4H block
+        if ts - last_trade_ts < 4 * 3600:
+            continue
+
         # --- LONGS ---
         if current_h1["c"] > sma20:
             for sup in supports:
@@ -164,7 +175,8 @@ def run_backtest():
                             entry = c5["c"]
                             sl = entry - (SL_PIPS * PIP_VALUE)
                             tp = entry + (TP_PIPS * PIP_VALUE)
-                            in_trade = True; direction = "long"
+                            in_trade = True
+                            direction = "long"
                             break
                     if in_trade: break
 
@@ -177,14 +189,15 @@ def run_backtest():
                             entry = c5["c"]
                             sl = entry + (SL_PIPS * PIP_VALUE)
                             tp = entry - (TP_PIPS * PIP_VALUE)
-                            in_trade = True; direction = "short"
+                            in_trade = True
+                            direction = "short"
                             break
                     if in_trade: break
 
     wins = len([t for t in trades if t["out"] == "TP"])
     losses = len([t for t in trades if t["out"] == "SL"])
     
-    print("\n=== BACKTEST RESULTS (FIXED 1:2 R:R SCALP) ===")
+    print("\n=== BACKTEST RESULTS (FIXED FEES + 5M SL/TP CHECK) ===")
     print(f"Total Trades: {len(trades)}")
     print(f"Wins: {wins} | Losses: {losses}")
     if len(trades) > 0: print(f"Win Rate: {(wins/len(trades))*100:.2f}%")

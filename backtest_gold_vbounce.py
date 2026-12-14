@@ -12,12 +12,14 @@ SMA_LEN_1H = 20
 SNR_LOOKBACK = 100   
 SNR_SWING_WIN = 3
 SNR_CLUSTER_TOL = 0.005
-SNR_MIN_TOUCHES = 2  # >= 2 (Catches Double & Triple Tops/Bottoms)
+SNR_MIN_TOUCHES = 2  
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
-SL_BUFFER_PCT = 0.001
-FIXED_TP_PIPS = 30    
-MIN_RR = 2.0 
+
+# FIXED PIP SCALPING TARGETS
+TP_PIPS = 30
+SL_PIPS = 15
+PIP_VALUE = 0.10 # 1 pip on Gold is $0.10
 
 # News Blackout
 NFP_DATES = [
@@ -84,39 +86,7 @@ def detect_zones(candles, side):
     for s in swings:
         if clusters and abs(s - clusters[-1][-1]) / clusters[-1][-1] <= SNR_CLUSTER_TOL: clusters[-1].append(s)
         else: clusters.append([s])
-    # FIX: Changed == to >= to catch Triple Tops/Bottoms
-    return [sum(c)/len(c) for c in clusters if len(c) >= SNR_MIN_TOUCHES]
-
-def detect_head_shoulders(candles):
-    highs = [c["h"] for c in candles]
-    w = SNR_SWING_WIN
-    peaks = []
-    for i in range(w, len(highs) - w):
-        if highs[i] == max(highs[i-w:i+w+1]):
-            peaks.append((i, highs[i]))
-    
-    if len(peaks) < 3: return False, 0
-    p1, p2, p3 = peaks[-3], peaks[-2], peaks[-1]
-    if p2[1] > p1[1] and p2[1] > p3[1]:
-        shoulder_diff = abs(p1[1] - p3[1]) / p1[1]
-        if shoulder_diff < 0.01:
-            return True, p1[1]
-    return False, 0
-
-def detect_trendline_low(candles):
-    lows = [c["l"] for c in candles]
-    w = SNR_SWING_WIN
-    troughs = []
-    for i in range(w, len(lows) - w):
-        if lows[i] == min(lows[i-w:i+w+1]):
-            troughs.append((i, lows[i]))
-    if len(troughs) < 3: return False, 0
-    t1, t2, t3 = troughs[-3], troughs[-2], troughs[-1]
-    if t2[1] > t1[1] and t3[1] > t2[1]:
-        slope = (t3[1] - t2[1]) / (t3[0] - t2[0])
-        expected_low = t3[1] + slope * (len(candles) - t3[0])
-        return True, expected_low
-    return False, 0
+    return [sum(c)/len(c) for c in clusters if len(c) >= 2]
 
 def is_bullish_confirm(c, prev, zone):
     if not (c["l"] <= zone * (1 + TOUCH_TOL_UP) and c["l"] >= zone * (1 - TOUCH_TOL_DOWN)): return False
@@ -144,7 +114,6 @@ def run_backtest():
     sl = 0
     tp = 0
     trades = []
-    zones_found = 0
 
     for i in range(SNR_LOOKBACK, len(h1)):
         current_h1 = h1[i]
@@ -190,77 +159,32 @@ def run_backtest():
         if current_h1["c"] > sma20:
             for sup in supports:
                 if any(c["l"] <= sup * (1 + TOUCH_TOL_UP) and c["l"] >= sup * (1 - TOUCH_TOL_DOWN) for c in block_5m):
-                    zones_found += 1
                     for j, c5 in enumerate(block_5m):
                         if is_bullish_confirm(c5, block_5m[j-1] if j>0 else None, sup):
-                            entry, sl = c5["c"], sup * (1 - SL_BUFFER_PCT)
-                            above = [r for r in resistances if r > entry]
-                            tp = min(above) if above else entry + (FIXED_TP_PIPS * 0.10)
-                            
-                            if sl < entry:
-                                rr = (tp - entry) / (entry - sl)
-                                if rr >= MIN_RR:
-                                    in_trade = True; direction = "long"; break
-                                else:
-                                    print(f"[{datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%d %H:%M')}] Long R:R rejected ({rr:.2f} < {MIN_RR})")
-                    if in_trade: break
-            
-            if not in_trade:
-                has_trend, tl_val = detect_trendline_low(h1_window)
-                if has_trend and any(c["l"] <= tl_val * (1 + TOUCH_TOL_UP) for c in block_5m):
-                    zones_found += 1
-                    for j, c5 in enumerate(block_5m):
-                        if is_bullish_confirm(c5, block_5m[j-1] if j>0 else None, tl_val):
-                            entry, sl = c5["c"], tl_val * (1 - SL_BUFFER_PCT)
-                            above = [r for r in resistances if r > entry]
-                            tp = min(above) if above else entry + (FIXED_TP_PIPS * 0.10)
-                            
-                            if sl < entry:
-                                rr = (tp - entry) / (entry - sl)
-                                if rr >= MIN_RR:
-                                    in_trade = True; direction = "long"; break
+                            entry = c5["c"]
+                            sl = entry - (SL_PIPS * PIP_VALUE)
+                            tp = entry + (TP_PIPS * PIP_VALUE)
+                            in_trade = True; direction = "long"
+                            break
                     if in_trade: break
 
         # --- SHORTS ---
         if not in_trade and current_h1["c"] < sma20:
             for res in resistances:
                 if any(c["h"] >= res * (1 - TOUCH_TOL_DOWN) and c["h"] <= res * (1 + TOUCH_TOL_UP) for c in block_5m):
-                    zones_found += 1
                     for j, c5 in enumerate(block_5m):
                         if is_bearish_confirm(c5, block_5m[j-1] if j>0 else None, res):
-                            entry, sl = c5["c"], res * (1 + SL_BUFFER_PCT)
-                            below = [s for s in supports if s < entry]
-                            tp = max(below) if below else entry - (FIXED_TP_PIPS * 0.10)
-                            
-                            if sl > entry:
-                                rr = (entry - tp) / (sl - entry)
-                                if rr >= MIN_RR:
-                                    in_trade = True; direction = "short"; break
-                                else:
-                                    print(f"[{datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%d %H:%M')}] Short R:R rejected ({rr:.2f} < {MIN_RR})")
-                    if in_trade: break
-            
-            if not in_trade:
-                has_hs, neckline = detect_head_shoulders(h1_window)
-                if has_hs and any(c["h"] >= neckline * (1 - TOUCH_TOL_DOWN) for c in block_5m):
-                    zones_found += 1
-                    for j, c5 in enumerate(block_5m):
-                        if is_bearish_confirm(c5, block_5m[j-1] if j>0 else None, neckline):
-                            entry, sl = c5["c"], neckline * (1 + SL_BUFFER_PCT)
-                            below = [s for s in supports if s < entry]
-                            tp = max(below) if below else entry - (FIXED_TP_PIPS * 0.10)
-                            
-                            if sl > entry:
-                                rr = (entry - tp) / (sl - entry)
-                                if rr >= MIN_RR:
-                                    in_trade = True; direction = "short"; break
+                            entry = c5["c"]
+                            sl = entry + (SL_PIPS * PIP_VALUE)
+                            tp = entry - (TP_PIPS * PIP_VALUE)
+                            in_trade = True; direction = "short"
+                            break
                     if in_trade: break
 
     wins = len([t for t in trades if t["out"] == "TP"])
     losses = len([t for t in trades if t["out"] == "SL"])
     
-    print("\n=== BACKTEST RESULTS (DT/DB + TRENDLINE + H&S) ===")
-    print(f"Total Zones Found: {zones_found}")
+    print("\n=== BACKTEST RESULTS (FIXED 1:2 R:R SCALP) ===")
     print(f"Total Trades: {len(trades)}")
     print(f"Wins: {wins} | Losses: {losses}")
     if len(trades) > 0: print(f"Win Rate: {(wins/len(trades))*100:.2f}%")

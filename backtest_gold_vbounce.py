@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 SYMBOL = "XAUUSD"
 REST = "https://api.gateio.ws/api/v4"
 STARTING_CAPITAL = 10.0
-FEE_RATE = 0.0002  # FIXED: 0.02% per side (realistic CFD fee)
+FEE_RATE = 0.0002  # 0.02% per side (0.04% round-trip)
 
 SMA_LEN_1H = 20      
 SNR_LOOKBACK = 100   
@@ -15,9 +15,10 @@ SNR_MIN_TOUCHES = 2
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
 
-TP_PIPS = 30
-SL_PIPS = 15
-PIP_VALUE = 0.10
+# UPDATED: Wider pips so fees don't eat the whole TP
+TP_PIPS = 100
+SL_PIPS = 50
+PIP_VALUE = 0.10  # 100 pips = $10.00 | 50 pips = $5.00
 
 NFP_DATES = [
     "2024-09-06", "2024-10-04", "2024-11-01", "2024-12-06",
@@ -128,7 +129,7 @@ def run_backtest():
         
         block_5m = [c for c in m5 if c["t"] >= ts and c["t"] < ts + 3600]
 
-        # Check trade management on 5m candles sequentially
+        # Manage trade on 5m candles
         if in_trade:
             for c5 in block_5m:
                 if direction == "long":
@@ -158,11 +159,10 @@ def run_backtest():
                         in_trade = False
                         break
             if in_trade: continue
-            # If just closed, don't open another in same hour
             last_trade_ts = ts
             continue
 
-        # Cooldown: only 1 trade per 4H block
+        # Cooldown: 1 trade per 4H block
         if ts - last_trade_ts < 4 * 3600:
             continue
 
@@ -197,7 +197,7 @@ def run_backtest():
     wins = len([t for t in trades if t["out"] == "TP"])
     losses = len([t for t in trades if t["out"] == "SL"])
     
-    print("\n=== BACKTEST RESULTS (FIXED FEES + 5M SL/TP CHECK) ===")
+    print("\n=== BACKTEST RESULTS (TP 100 PIPS / SL 50 PIPS) ===")
     print(f"Total Trades: {len(trades)}")
     print(f"Wins: {wins} | Losses: {losses}")
     if len(trades) > 0: print(f"Win Rate: {(wins/len(trades))*100:.2f}%")

@@ -10,10 +10,10 @@ from datetime import datetime, timezone
 SYMBOL = "XAUUSD"
 REST = "https://api.gateio.ws/api/v4"
 
-AI_PROVIDER = os.environ.get("AI_PROVIDER", "gemini").lower()
+AI_PROVIDER = os.environ.get("AI_PROVIDER", "groq").lower()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b")
 
 CONTRACT_SIZE = 100.0
 LOT_SIZE = 0.01
@@ -33,7 +33,7 @@ MAX_SL_PIPS = 50
 MAX_TP_PIPS = 100
 PIP_VALUE = 0.10
 
-MAX_CANDIDATES = 15          # fast run
+MAX_CANDIDATES = 15
 SAMPLE_DAYS = 30
 ENTRY_COOLDOWN_HOURS = 4
 MAX_HOLD_HOURS = 48
@@ -121,56 +121,6 @@ def render_chart(h1_window, supports, resistances, current_close):
     plt.close(fig)
     return buf.getvalue()
 
-GEMINI_MODEL = None
-
-def probe_gemini_model():
-    candidates = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-2.5-flash"]
-    tiny_payload = {"contents": [{"parts": [{"text": "Reply with OK"}]}]}
-    for model in candidates:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
-        try:
-            r = requests.post(url, json=tiny_payload, timeout=REQUEST_TIMEOUT)
-            if r.status_code == 200:
-                print(f"✅ Using Gemini model: {model}")
-                return model
-            else:
-                print(f"❌ Probe {model}: HTTP {r.status_code}")
-        except Exception as e:
-            print(f"❌ Probe {model} error: {e}")
-    return None
-
-def call_gemini(prompt, img_bytes):
-    global GEMINI_MODEL
-    if not GEMINI_MODEL:
-        return None
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    payload = {
-        "contents": [{"parts": [
-            {"text": prompt},
-            {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(img_bytes).decode()}}
-        ]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 400}
-    }
-    for attempt in range(2):
-        try:
-            r = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
-        except Exception as e:
-            print(f"Gemini network error: {e}")
-            return None
-        if r.status_code == 200:
-            data = r.json()
-            try:
-                return data["candidates"][0]["content"]["parts"][0]["text"]
-            except Exception:
-                return None
-        if r.status_code == 429:
-            print("Gemini 429 rate limit, waiting 20s...")
-            time.sleep(20)
-            continue
-        print(f"Gemini HTTP {r.status_code}: {r.text[:200]}")
-        return None
-    return None
-
 def call_groq(prompt, img_bytes):
     url = "https://api.groq.com/openai/v1/chat/completions"
     payload = {
@@ -183,17 +133,23 @@ def call_groq(prompt, img_bytes):
         "temperature": 0.2
     }
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-    r = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
-    r.raise_for_status()
-    data = r.json()
-    try:
-        return data["choices"][0]["message"]["content"]
-    except Exception:
+    for attempt in range(2):
+        r = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
+        if r.status_code == 200:
+            data = r.json()
+            try:
+                return data["choices"][0]["message"]["content"]
+            except Exception:
+                return None
+        if r.status_code == 429:
+            print("Groq 429 rate limit, waiting 15s...")
+            time.sleep(15)
+            continue
+        print(f"Groq HTTP {r.status_code}: {r.text[:200]}")
         return None
+    return None
 
 def ask_vision(prompt, img_bytes):
-    if AI_PROVIDER == "gemini" and GEMINI_API_KEY:
-        return call_gemini(prompt, img_bytes)
     if AI_PROVIDER == "groq" and GROQ_API_KEY:
         return call_groq(prompt, img_bytes)
     return None
@@ -258,24 +214,12 @@ Return ONLY JSON, no markdown:
 """
 
 def main():
-    global GEMINI_MODEL
-    if AI_PROVIDER == "gemini":
-        if not GEMINI_API_KEY:
-            print("ERROR: GEMINI_API_KEY missing.")
-            return
-        GEMINI_MODEL = probe_gemini_model()
-        if not GEMINI_MODEL:
-            print("ERROR: No working Gemini model found.")
-            return
-    elif AI_PROVIDER == "groq":
-        if not GROQ_API_KEY:
-            print("ERROR: GROQ_API_KEY missing.")
-            return
-    else:
-        print("ERROR: Unknown AI_PROVIDER")
+    if AI_PROVIDER == "groq" and not GROQ_API_KEY:
+        print("ERROR: GROQ_API_KEY missing.")
         return
 
-    print(f"Provider: {AI_PROVIDER} | Capital: ${STARTING_CAPITAL} | Lot: {LOT_SIZE} ({OZ} oz)")
+    print(f"Provider: {AI_PROVIDER} | Model: {GROQ_MODEL}")
+    print(f"Capital: ${STARTING_CAPITAL} | Lot: {LOT_SIZE} ({OZ} oz)")
     print("Fetching Gate TradFi XAUUSD data...")
     h1 = fetch_tradfi(SYMBOL, "1h", 4000)
     m5 = fetch_tradfi(SYMBOL, "5m", 48000)
@@ -381,7 +325,6 @@ def main():
         except Exception:
             sl = tp = None
 
-        # Clamp AI SL/TP to safe max pips so AI can't send -$27 stops
         if decision == "BUY":
             max_sl = entry - MAX_SL_PIPS * PIP_VALUE
             max_tp = entry + MAX_TP_PIPS * PIP_VALUE

@@ -5,13 +5,11 @@ from datetime import datetime, timezone
 SYMBOL = "XAUUSD"
 REST = "https://api.gateio.ws/api/v4"
 
-# === GATE.IO XAUUSD CFD SPECS (from app screenshots) ===
-CONTRACT_SIZE = 100.0      # 100 oz per 1.00 lot
-MIN_LOT = 0.01             # 0.01 lot = 1 oz minimum
-SPREAD_PER_OZ = 0.10       # Bid/Ask diff = 10 ticks = $0.10 per oz
-STOP_OUT_LEVEL = 0.50      # 50% margin level stop-out
+CONTRACT_SIZE = 100.0
+MIN_LOT = 0.01
+SPREAD_PER_OZ = 0.10
+STOP_OUT_LEVEL = 0.50
 
-# === STRATEGY (Run #15 winning logic) ===
 SMA_LEN_1H = 20
 SNR_LOOKBACK = 100
 SNR_SWING_WIN = 3
@@ -22,9 +20,8 @@ TOUCH_TOL_DOWN = 0.008
 
 TP_PIPS = 100
 SL_PIPS = 50
-PIP_VALUE = 0.10  # 100 pips = $10 move, 50 pips = $5 move
+PIP_VALUE = 0.10
 
-# === NEWS BLACKOUT ===
 NFP_DATES = ["2024-09-06","2024-10-04","2024-11-01","2024-12-06",
              "2025-01-03","2025-02-07","2025-03-07","2025-04-04",
              "2025-05-02","2025-06-06","2025-07-04","2025-08-01",
@@ -107,9 +104,8 @@ def is_bearish_confirm(c, prev, zone):
     return (upper_wick >= body * 0.5 or (prev is not None and c["c"] < prev["l"] and c["o"] >= prev["c"]))
 
 def run_scenario(h1, m5, starting_capital, leverage, lot_size):
-    """Gate.io CFD backtest with exact contract specs."""
-    oz = lot_size * CONTRACT_SIZE       # 0.01 lot = 1 oz
-    spread_cost = SPREAD_PER_OZ * oz    # round-trip spread cost
+    oz = lot_size * CONTRACT_SIZE
+    spread_cost = SPREAD_PER_OZ * oz
 
     equity = starting_capital
     peak_equity = equity
@@ -135,6 +131,8 @@ def run_scenario(h1, m5, starting_capital, leverage, lot_size):
 
         if is_news_window(ts): continue
 
+        # FIX: use previous CLOSED 1H candle for trend, no look-ahead
+        prev_h1 = h1[i-1]
         sma20 = compute_sma(h1[:i], SMA_LEN_1H)
         if sma20 is None: continue
 
@@ -147,87 +145,91 @@ def run_scenario(h1, m5, starting_capital, leverage, lot_size):
         if in_trade:
             for c5 in block_5m:
                 if direction == "long":
-                    # Check stop-out first (if price falls to stop-out level)
                     if stop_out_price is not None and c5["l"] <= stop_out_price:
                         loss = equity - (margin_used * STOP_OUT_LEVEL)
                         equity -= max(loss, 0)
                         trades.append({"out": "STOP_OUT", "pnl": -loss})
                         stop_outs += 1
                         in_trade = False
+                        last_close_ts = c5["t"]
                         break
                     if c5["l"] <= sl:
                         pnl = (sl - entry) * oz - spread_cost
                         equity += pnl
                         trades.append({"out": "SL", "pnl": pnl})
                         in_trade = False
+                        last_close_ts = c5["t"]
                         break
                     elif c5["h"] >= tp:
                         pnl = (tp - entry) * oz - spread_cost
                         equity += pnl
                         trades.append({"out": "TP", "pnl": pnl})
                         in_trade = False
+                        last_close_ts = c5["t"]
                         break
-                else:  # short
+                else:
                     if stop_out_price is not None and c5["h"] >= stop_out_price:
                         loss = equity - (margin_used * STOP_OUT_LEVEL)
                         equity -= max(loss, 0)
                         trades.append({"out": "STOP_OUT", "pnl": -loss})
                         stop_outs += 1
                         in_trade = False
+                        last_close_ts = c5["t"]
                         break
                     if c5["h"] >= sl:
                         pnl = (entry - sl) * oz - spread_cost
                         equity += pnl
                         trades.append({"out": "SL", "pnl": pnl})
                         in_trade = False
+                        last_close_ts = c5["t"]
                         break
                     elif c5["l"] <= tp:
                         pnl = (entry - tp) * oz - spread_cost
                         equity += pnl
                         trades.append({"out": "TP", "pnl": pnl})
                         in_trade = False
+                        last_close_ts = c5["t"]
                         break
 
             if equity > peak_equity: peak_equity = equity
             dd = (peak_equity - equity) / peak_equity * 100 if peak_equity > 0 else 0
             if dd > max_dd: max_dd = dd
-
             if in_trade: continue
-            last_close_ts = ts
             continue
 
-        # Cooldown 4H after close
         if ts - last_close_ts < 4 * 3600:
             continue
 
-        # Margin check: need margin + spread buffer
-        price_now = current_h1["c"]
+        # Margin check using current open price
+        price_now = current_h1["o"]
         margin_needed = (price_now * oz) / leverage
         if margin_needed + spread_cost > equity * 0.95:
             margin_skips += 1
             continue
 
-        # Find entry signal in this hour's 5m candles
         signal_dir = None
         signal_entry = None
+        signal_j = None
 
-        if current_h1["c"] > sma20:
+        if prev_h1["c"] > sma20:
             for sup in supports:
                 if any(c["l"] <= sup * (1 + TOUCH_TOL_UP) and c["l"] >= sup * (1 - TOUCH_TOL_DOWN) for c in block_5m):
                     for j, c5 in enumerate(block_5m):
                         if is_bullish_confirm(c5, block_5m[j-1] if j>0 else None, sup):
                             signal_dir = "long"
                             signal_entry = c5["c"]
+                            signal_j = j
                             break
                     if signal_dir: break
 
-        if not signal_dir and current_h1["c"] < sma20:
+        if not signal_dir and prev_h1["c"] < sma20:
             for res in resistances:
                 if any(c["h"] >= res * (1 - TOUCH_TOL_DOWN) and c["h"] <= res * (1 + TOUCH_TOL_UP) for c in block_5m):
                     for j, c5 in enumerate(block_5m):
                         if is_bearish_confirm(c5, block_5m[j-1] if j>0 else None, res):
                             signal_dir = "short"
                             signal_entry = c5["c"]
+                            signal_j = j
                             break
                     if signal_dir: break
 
@@ -237,7 +239,6 @@ def run_scenario(h1, m5, starting_capital, leverage, lot_size):
             if signal_dir == "long":
                 sl = entry - (SL_PIPS * PIP_VALUE)
                 tp = entry + (TP_PIPS * PIP_VALUE)
-                # Stop-out price: when floating loss = equity - margin_used*0.5
                 max_loss_before_so = equity - margin_used * STOP_OUT_LEVEL
                 stop_out_price = entry - (max_loss_before_so / oz)
             else:
@@ -245,26 +246,75 @@ def run_scenario(h1, m5, starting_capital, leverage, lot_size):
                 tp = entry - (TP_PIPS * PIP_VALUE)
                 max_loss_before_so = equity - margin_used * STOP_OUT_LEVEL
                 stop_out_price = entry + (max_loss_before_so / oz)
-            in_trade = True
-            direction = signal_dir
+
+            # FIX: check remaining same-hour 5m candles immediately
+            for k in range(signal_j + 1, len(block_5m)):
+                ck = block_5m[k]
+                if signal_dir == "long":
+                    if ck["l"] <= stop_out_price:
+                        loss = equity - (margin_used * STOP_OUT_LEVEL)
+                        equity -= max(loss, 0)
+                        trades.append({"out": "STOP_OUT", "pnl": -loss})
+                        stop_outs += 1
+                        in_trade = False
+                        last_close_ts = ck["t"]
+                        break
+                    if ck["l"] <= sl:
+                        pnl = (sl - entry) * oz - spread_cost
+                        equity += pnl
+                        trades.append({"out": "SL", "pnl": pnl})
+                        in_trade = False
+                        last_close_ts = ck["t"]
+                        break
+                    elif ck["h"] >= tp:
+                        pnl = (tp - entry) * oz - spread_cost
+                        equity += pnl
+                        trades.append({"out": "TP", "pnl": pnl})
+                        in_trade = False
+                        last_close_ts = ck["t"]
+                        break
+                else:
+                    if ck["h"] >= stop_out_price:
+                        loss = equity - (margin_used * STOP_OUT_LEVEL)
+                        equity -= max(loss, 0)
+                        trades.append({"out": "STOP_OUT", "pnl": -loss})
+                        stop_outs += 1
+                        in_trade = False
+                        last_close_ts = ck["t"]
+                        break
+                    if ck["h"] >= sl:
+                        pnl = (entry - sl) * oz - spread_cost
+                        equity += pnl
+                        trades.append({"out": "SL", "pnl": pnl})
+                        in_trade = False
+                        last_close_ts = ck["t"]
+                        break
+                    elif ck["l"] <= tp:
+                        pnl = (entry - tp) * oz - spread_cost
+                        equity += pnl
+                        trades.append({"out": "TP", "pnl": pnl})
+                        in_trade = False
+                        last_close_ts = ck["t"]
+                        break
+
+            if in_trade:
+                # still open after this hour; will be managed next hours
+                pass
+            else:
+                if equity > peak_equity: peak_equity = equity
+                dd = (peak_equity - equity) / peak_equity * 100 if peak_equity > 0 else 0
+                if dd > max_dd: max_dd = dd
 
     wins = sum(1 for t in trades if t["out"] == "TP")
     losses = sum(1 for t in trades if t["out"] == "SL")
     return {
-        "capital": starting_capital,
-        "leverage": leverage,
-        "lot": lot_size,
-        "oz": oz,
-        "trades": len(trades),
-        "wins": wins,
-        "losses": losses,
+        "capital": starting_capital, "leverage": leverage, "lot": lot_size, "oz": oz,
+        "trades": len(trades), "wins": wins, "losses": losses,
         "wr": (wins / len(trades) * 100) if trades else 0,
         "final": equity,
         "return_pct": ((equity - starting_capital) / starting_capital) * 100,
-        "max_dd": max_dd,
-        "stop_outs": stop_outs,
-        "margin_skips": margin_skips,
-        "blown": blown_up,
+        "max_dd": max_dd, "stop_outs": stop_outs,
+        "margin_skips": margin_skips, "blown": blown_up,
     }
 
 def main():
@@ -273,7 +323,7 @@ def main():
     m5 = fetch_tradfi(SYMBOL, "5m", 48000)
     period_days = (h1[-1]["t"] - h1[0]["t"]) / 86400
     print(f"Period: {datetime.fromtimestamp(h1[0]['t'], tz=timezone.utc).strftime('%Y-%m-%d')} -> {datetime.fromtimestamp(h1[-1]['t'], tz=timezone.utc).strftime('%Y-%m-%d')} (~{period_days:.0f} days)")
-    print(f"Gate specs: Contract={CONTRACT_SIZE}oz | MinLot={MIN_LOT} (={MIN_LOT*CONTRACT_SIZE}oz) | Spread=${SPREAD_PER_OZ}/oz | StopOut={STOP_OUT_LEVEL*100:.0f}%")
+    print(f"FIXED VERSION: same-hour SL/TP check + no look-ahead")
     print()
 
     scenarios = [

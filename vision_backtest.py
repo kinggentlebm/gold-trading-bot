@@ -10,20 +10,18 @@ from datetime import datetime, timezone
 SYMBOL = "XAUUSD"
 REST = "https://api.gateio.ws/api/v4"
 
-AI_PROVIDER = os.environ.get("AI_PROVIDER", "groq").lower()
+AI_PROVIDER = os.environ.get("AI_PROVIDER", "gemini").lower()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
 
-# Gate CFD specs (from app)
 CONTRACT_SIZE = 100.0
 LOT_SIZE = 0.01
-OZ = LOT_SIZE * CONTRACT_SIZE   # 1 oz
+OZ = LOT_SIZE * CONTRACT_SIZE
 SPREAD_PER_OZ = 0.10
-STARTING_CAPITAL = 100.0        # use $100 to see the edge clearly
+STARTING_CAPITAL = 100.0
 LEVERAGE = 500.0
 
-# King strategy params
 SMA_LEN_1H = 20
 SNR_LOOKBACK = 100
 SNR_SWING_WIN = 3
@@ -35,14 +33,12 @@ FALLBACK_SL_PIPS = 50
 FALLBACK_TP_PIPS = 100
 PIP_VALUE = 0.10
 
-# Backtest limits
 MAX_CANDIDATES = 80
 SAMPLE_DAYS = 60
 ENTRY_COOLDOWN_HOURS = 4
 MAX_HOLD_HOURS = 48
 SLEEP_BETWEEN_CALLS = 3
 
-# News Blackout
 NFP_DATES = ["2024-09-06","2024-10-04","2024-11-01","2024-12-06",
              "2025-01-03","2025-02-07","2025-03-07","2025-04-04",
              "2025-05-02","2025-06-06","2025-07-04","2025-08-01",
@@ -113,7 +109,7 @@ def render_chart(h1_window, supports, resistances, current_close):
     buf = io.BytesIO()
     fig, axes = mpf.plot(df[["Open","High","Low","Close"]], type="candle", style="yahoo",
                          returnfig=True, figsize=(10, 5),
-                         title=f"{SYMBOL} 1H chart at {datetime.fromtimestamp(h1_window[-1]['t'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
+                         title=f"{SYMBOL} 1H at {datetime.fromtimestamp(h1_window[-1]['t'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
     ax = axes[0]
     for s in supports[-3:]:
         ax.axhline(s, color="green", linestyle=":", linewidth=1.2, alpha=0.8)
@@ -125,21 +121,25 @@ def render_chart(h1_window, supports, resistances, current_close):
     return buf.getvalue()
 
 def call_gemini(prompt, img_bytes):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}"
-    payload = {
-        "contents": [{"parts": [
-            {"text": prompt},
-            {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(img_bytes).decode()}}
-        ]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 400}
-    }
-    r = requests.post(url, json=payload, timeout=60)
-    r.raise_for_status()
-    data = r.json()
-    try:
-        return data["candidates"][0]["content"]["parts"][0]["text"]
-    except Exception:
-        return None
+    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+        payload = {
+            "contents": [{"parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(img_bytes).decode()}}
+            ]}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 400}
+        }
+        r = requests.post(url, json=payload, timeout=60)
+        if r.status_code == 200:
+            data = r.json()
+            try:
+                return data["candidates"][0]["content"]["parts"][0]["text"]
+            except Exception:
+                return None
+        print(f"Gemini model {model} failed HTTP {r.status_code}: {r.text[:200]}")
+    return None
 
 def call_groq(prompt, img_bytes):
     url = "https://api.groq.com/openai/v1/chat/completions"
@@ -182,14 +182,13 @@ def parse_ai_json(text):
     except Exception:
         return None
 
-def simulate_trade(entry_ts, decision, entry, sl, tp, m5_times, m5_list):
+def simulate_trade(entry_ts, decision, entry, sl, tp, m5_list):
     entry_end_ts = entry_ts + 3600
     max_ts = entry_end_ts + MAX_HOLD_HOURS * 3600
     last_price = entry
-    for idx, ts in enumerate(m5_times):
+    for ts, o, h, l, c in m5_list:
         if ts < entry_end_ts: continue
         if ts > max_ts: break
-        o, h, l, c = m5_list[idx][1:]
         last_price = c
         if decision == "BUY":
             if l <= sl:
@@ -210,43 +209,38 @@ def simulate_trade(entry_ts, decision, entry, sl, tp, m5_times, m5_list):
 def build_prompt(cand):
     return f"""You are an expert King GBM trader analyzing a XAUUSD 1H chart.
 
-Current context:
+Context:
 - 1H close: {cand['close']:.2f}
-- 1H trend from mechanics: {cand['trend']}
-- Price just touched 1H {cand['touched'][0]} zone at {cand['touched'][1]:.2f}
+- Mechanics trend: {cand['trend']}
+- Price touched 1H {cand['touched'][0]} at {cand['touched'][1]:.2f}
 - Green dotted = support zones | Red dotted = resistance zones | Blue solid = current close
 
-Follow King's exact class rules:
-1. LOOK LEFT FIRST: Study historical SNR zones on the chart. Was this zone previously support/resistance (RBS/SBR)?
-2. STRONG vs WEAK SNR: 2+ clear rejections = strong.
+Follow King's class rules:
+1. LOOK LEFT: Was this zone previously support/resistance (RBS/SBR)?
+2. STRONG vs WEAK SNR: 2+ rejections = strong.
 3. TREND: HH/HL = uptrend, LH/LL = downtrend.
-4. PATTERNS: Check for Head & Shoulders, Inverse H&S, Double Top, Double Bottom, Triangle, Wedge, Flag, Pennant.
-5. TRENDLINE: Clean touches or breakout?
-6. ENTRY RULE: Only BUY at strong Support in an uptrend, or SELL at strong Resistance in a downtrend.
-7. If setup is weak/unclear, return WAIT.
+4. PATTERNS: Double Top/Bottom, Head & Shoulders, Inverse H&S, Triangle, Wedge, Flag, Pennant, Trendline.
+5. ENTRY: BUY strong Support in uptrend, SELL strong Resistance in downtrend.
+6. If setup weak/unclear, return WAIT.
 
-Return ONLY JSON (no other text, no markdown):
+Return ONLY JSON, no markdown:
 {{"decision":"BUY"|"SELL"|"WAIT","confidence":0-100,"sl":number|null,"tp":number|null,"pattern":"double_bottom"|"double_top"|"h_and_s"|"ih_and_s"|"trendline"|"rbs"|"sbr"|"triangle"|"wedge"|"flag"|"none","reason":"short"}}
 """
 
 def main():
-    if not (GROQ_API_KEY or GEMINI_API_KEY):
-        print("ERROR: No GROQ_API_KEY or GEMINI_API_KEY set in GitHub Secrets.")
+    if AI_PROVIDER == "gemini" and not GEMINI_API_KEY:
+        print("ERROR: AI_PROVIDER=gemini but GEMINI_API_KEY missing.")
         return
     if AI_PROVIDER == "groq" and not GROQ_API_KEY:
         print("ERROR: AI_PROVIDER=groq but GROQ_API_KEY missing.")
         return
-    if AI_PROVIDER == "gemini" and not GEMINI_API_KEY:
-        print("ERROR: AI_PROVIDER=gemini but GEMINI_API_KEY missing.")
-        return
 
-    print(f"Provider: {AI_PROVIDER} | Starting capital: ${STARTING_CAPITAL} | Lot: {LOT_SIZE} ({OZ} oz)")
+    print(f"Provider: {AI_PROVIDER} | Capital: ${STARTING_CAPITAL} | Lot: {LOT_SIZE} ({OZ} oz)")
     print("Fetching Gate TradFi XAUUSD data...")
     h1 = fetch_tradfi(SYMBOL, "1h", 4000)
     m5 = fetch_tradfi(SYMBOL, "5m", 48000)
     print(f"Loaded {len(h1)} 1H | {len(m5)} 5m")
 
-    m5_times = [c["t"] for c in m5]
     m5_list = [(c["t"], c["o"], c["h"], c["l"], c["c"]) for c in m5]
 
     now_ts = h1[-1]["t"]
@@ -330,11 +324,11 @@ def main():
             time.sleep(SLEEP_BETWEEN_CALLS)
             continue
         if decision == "BUY" and cand["trend"] != "up":
-            print("  skipped: BUY in downtrend (King rule)")
+            print("  skipped: BUY in downtrend")
             time.sleep(SLEEP_BETWEEN_CALLS)
             continue
         if decision == "SELL" and cand["trend"] != "down":
-            print("  skipped: SELL in uptrend (King rule)")
+            print("  skipped: SELL in uptrend")
             time.sleep(SLEEP_BETWEEN_CALLS)
             continue
 
@@ -365,7 +359,7 @@ def main():
             time.sleep(SLEEP_BETWEEN_CALLS)
             continue
 
-        out = simulate_trade(cand["ts"], decision, entry, sl, tp, m5_times, m5_list)
+        out = simulate_trade(cand["ts"], decision, entry, sl, tp, m5_list)
         print(f"  -> {out['out']} | exit={out['exit']:.2f} | pnl=${out['pnl']:+.2f}")
         trades.append({"ts": cand["ts"], "decision": decision, "pattern": pattern,
                        "conf": conf, "entry": entry, "sl": sl, "tp": tp,
@@ -382,7 +376,7 @@ def main():
     timeouts = [t for t in trades if t["outcome"] == "TIMEOUT"]
     print(f"TP: {len(wins)} | SL: {len(losses)} | Timeout: {len(timeouts)}")
     if trades:
-        print(f"Win rate (TP/TIMEOUT positive): {sum(1 for t in trades if t['pnl'] > 0)/len(trades)*100:.1f}%")
+        print(f"Win rate (positive PnL): {sum(1 for t in trades if t['pnl'] > 0)/len(trades)*100:.1f}%")
 
     equity = STARTING_CAPITAL
     peak = equity
@@ -397,7 +391,6 @@ def main():
     print(f"Net return: {((equity - STARTING_CAPITAL) / STARTING_CAPITAL * 100):+.2f}%")
     print(f"Max drawdown: {max_dd:.1f}%")
 
-    # Pattern breakdown
     print("\nBy pattern:")
     patterns = {}
     for t in trades:

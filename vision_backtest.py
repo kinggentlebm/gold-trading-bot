@@ -11,15 +11,14 @@ SYMBOL = "XAUUSD"
 REST = "https://api.gateio.ws/api/v4"
 
 AI_PROVIDER = os.environ.get("AI_PROVIDER", "groq").lower()
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "")
 
 CONTRACT_SIZE = 100.0
 LOT_SIZE = 0.01
 OZ = LOT_SIZE * CONTRACT_SIZE
 SPREAD_PER_OZ = 0.10
-STARTING_CAPITAL = 100.0
+STARTING_CAPITAL = 1000.0
 
 SMA_LEN_1H = 20
 SNR_LOOKBACK = 100
@@ -29,11 +28,15 @@ SNR_MIN_TOUCHES = 2
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
 
-MAX_SL_PIPS = 50
-MAX_TP_PIPS = 100
-PIP_VALUE = 0.10
+# New ATR-based risk limits
+ATR_LEN = 14
+MIN_SL_ATR = 0.8
+MAX_SL_ATR = 2.5
+MIN_TP_ATR = 1.5
+MAX_TP_ATR = 5.0
+MIN_CONFIDENCE = 70
 
-MAX_CANDIDATES = 15
+MAX_CANDIDATES = 30
 SAMPLE_DAYS = 30
 ENTRY_COOLDOWN_HOURS = 4
 MAX_HOLD_HOURS = 48
@@ -103,6 +106,16 @@ def detect_zones(candles, side):
             clusters.append([s])
     return [sum(c)/len(c) for c in clusters if len(c) >= SNR_MIN_TOUCHES]
 
+def compute_atr(h1_window, n=ATR_LEN):
+    if len(h1_window) < n: return None
+    trs = []
+    for k in range(-n, 0):
+        c = h1_window[k]
+        prev_c = h1_window[k-1]["c"] if k-1 >= -len(h1_window) else c["o"]
+        tr = max(c["h"] - c["l"], abs(c["h"] - prev_c), abs(c["l"] - prev_c))
+        trs.append(tr)
+    return sum(trs) / len(trs)
+
 def render_chart(h1_window, supports, resistances, current_close):
     df = pd.DataFrame(h1_window[-80:]).copy()
     df["t"] = pd.to_datetime(df["t"], unit="s", utc=True)
@@ -121,10 +134,37 @@ def render_chart(h1_window, supports, resistances, current_close):
     plt.close(fig)
     return buf.getvalue()
 
+GROQ_MODEL_ACTIVE = None
+
+def probe_groq_model():
+    candidates = []
+    if GROQ_MODEL:
+        candidates.append(GROQ_MODEL)
+    candidates.extend([
+        "qwen/qwen3.8-27b",
+        "qwen/qwen3.6-27b",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
+    ])
+    for model in candidates:
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        payload = {"model": model, "messages": [{"role": "user", "content": "Reply OK"}], "max_tokens": 5}
+        headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
+            if r.status_code == 200:
+                print(f"✅ Using Groq model: {model}")
+                return model
+            else:
+                print(f"❌ Probe {model}: HTTP {r.status_code} {r.text[:120]}")
+        except Exception as e:
+            print(f"❌ Probe {model} error: {e}")
+    return None
+
 def call_groq(prompt, img_bytes):
     url = "https://api.groq.com/openai/v1/chat/completions"
     payload = {
-        "model": GROQ_MODEL,
+        "model": GROQ_MODEL_ACTIVE,
         "messages": [{"role": "user", "content": [
             {"type": "text", "text": prompt},
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{base64.b64encode(img_bytes).decode()}"}}
@@ -193,10 +233,13 @@ def simulate_trade(entry_ts, decision, entry, sl, tp, m5_list):
     return {"out": "TIMEOUT", "pnl": pnl, "exit": last_price}
 
 def build_prompt(cand):
+    atr = cand.get("atr")
+    atr_str = f"{atr:.2f}" if atr else "unknown"
     return f"""You are an expert King GBM trader analyzing a XAUUSD 1H chart.
 
 Context:
 - 1H close: {cand['close']:.2f}
+- 1H ATR(14): {atr_str}
 - Mechanics trend: {cand['trend']}
 - Price touched 1H {cand['touched'][0]} at {cand['touched'][1]:.2f}
 - Green dotted = support zones | Red dotted = resistance zones | Blue solid = current close
@@ -208,18 +251,24 @@ Follow King's class rules:
 4. PATTERNS: Double Top/Bottom, Head & Shoulders, Inverse H&S, Triangle, Wedge, Flag, Pennant, Trendline.
 5. ENTRY: BUY strong Support in uptrend, SELL strong Resistance in downtrend.
 6. If setup weak/unclear, return WAIT.
+7. Set SL beyond structural invalidation (at least ~1× ATR away), TP at next opposing zone or at least 2R.
 
 Return ONLY JSON, no markdown:
 {{"decision":"BUY"|"SELL"|"WAIT","confidence":0-100,"sl":number|null,"tp":number|null,"pattern":"double_bottom"|"double_top"|"h_and_s"|"ih_and_s"|"trendline"|"rbs"|"sbr"|"triangle"|"wedge"|"flag"|"none","reason":"short"}}
 """
 
 def main():
+    global GROQ_MODEL_ACTIVE
     if AI_PROVIDER == "groq" and not GROQ_API_KEY:
         print("ERROR: GROQ_API_KEY missing.")
         return
 
-    print(f"Provider: {AI_PROVIDER} | Model: {GROQ_MODEL}")
-    print(f"Capital: ${STARTING_CAPITAL} | Lot: {LOT_SIZE} ({OZ} oz)")
+    print(f"Provider: {AI_PROVIDER} | Capital: ${STARTING_CAPITAL} | Lot: {LOT_SIZE} ({OZ} oz)")
+    GROQ_MODEL_ACTIVE = probe_groq_model()
+    if not GROQ_MODEL_ACTIVE:
+        print("ERROR: No working Groq vision model found.")
+        return
+
     print("Fetching Gate TradFi XAUUSD data...")
     h1 = fetch_tradfi(SYMBOL, "1h", 4000)
     m5 = fetch_tradfi(SYMBOL, "5m", 48000)
@@ -230,7 +279,7 @@ def main():
     now_ts = h1[-1]["t"]
     start_ts = now_ts - SAMPLE_DAYS * 86400
     start_i = next((i for i, c in enumerate(h1) if c["t"] >= start_ts), 0)
-    start_i = max(start_i, SNR_LOOKBACK + SMA_LEN_1H)
+    start_i = max(start_i, SNR_LOOKBACK + SMA_LEN_1H + ATR_LEN)
     print(f"Scanning from {datetime.fromtimestamp(h1[start_i]['t'], tz=timezone.utc).strftime('%Y-%m-%d')} to now")
 
     candidates = []
@@ -238,7 +287,7 @@ def main():
     for i in range(start_i, len(h1)):
         if len(candidates) >= MAX_CANDIDATES:
             break
-        if i < SNR_LOOKBACK + SMA_LEN_1H:
+        if i < SNR_LOOKBACK + SMA_LEN_1H + ATR_LEN:
             continue
         if h1[i]["t"] - last_cand_ts < ENTRY_COOLDOWN_HOURS * 3600:
             continue
@@ -261,12 +310,14 @@ def main():
             continue
         if is_news_window(h1[i]["t"]):
             continue
+        atr = compute_atr(h1_window, ATR_LEN)
         candidates.append({
             "i": i, "ts": h1[i]["t"], "close": h1[i]["c"],
             "trend": "up" if up else "down",
             "touched": touched,
             "h1_window": h1[i - 80:i],
             "supports": supports, "resistances": resistances,
+            "atr": atr,
         })
         last_cand_ts = h1[i]["t"]
 
@@ -275,9 +326,13 @@ def main():
     trades = []
     ai_calls = 0
     ai_errors = 0
+    skipped_conf = 0
+    skipped_trend = 0
+    skipped_rr = 0
+
     for idx, cand in enumerate(candidates):
         ai_calls += 1
-        print(f"[{idx+1}/{len(candidates)}] {datetime.fromtimestamp(cand['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} trend={cand['trend']} touched={cand['touched'][0]}@{cand['touched'][1]:.2f}")
+        print(f"[{idx+1}/{len(candidates)}] {datetime.fromtimestamp(cand['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} trend={cand['trend']} touched={cand['touched'][0]}@{cand['touched'][1]:.2f} atr={cand['atr']:.2f}")
         try:
             img_bytes = render_chart(cand["h1_window"], cand["supports"], cand["resistances"], cand["close"])
         except Exception as e:
@@ -302,21 +357,29 @@ def main():
         conf = parsed.get("confidence", 0)
         pattern = parsed.get("pattern", "none")
         reason = parsed.get("reason", "")
-        print(f"  AI: {decision} (conf {conf}) pattern={pattern} | {reason}")
+        print(f"  AI: {decision} (conf {conf}) pattern={pattern} | {reason[:150]}")
 
         if decision not in ("BUY", "SELL"):
             time.sleep(SLEEP_BETWEEN_CALLS)
             continue
+        if conf < MIN_CONFIDENCE:
+            print(f"  skipped: confidence {conf} < {MIN_CONFIDENCE}")
+            skipped_conf += 1
+            time.sleep(SLEEP_BETWEEN_CALLS)
+            continue
         if decision == "BUY" and cand["trend"] != "up":
             print("  skipped: BUY in downtrend")
+            skipped_trend += 1
             time.sleep(SLEEP_BETWEEN_CALLS)
             continue
         if decision == "SELL" and cand["trend"] != "down":
             print("  skipped: SELL in uptrend")
+            skipped_trend += 1
             time.sleep(SLEEP_BETWEEN_CALLS)
             continue
 
         entry = cand["close"]
+        atr = cand["atr"] if cand["atr"] and cand["atr"] > 0 else entry * 0.005
         sl = parsed.get("sl")
         tp = parsed.get("tp")
         try:
@@ -325,39 +388,54 @@ def main():
         except Exception:
             sl = tp = None
 
+        min_sl_dist = MIN_SL_ATR * atr
+        max_sl_dist = MAX_SL_ATR * atr
+        min_tp_dist = MIN_TP_ATR * atr
+        max_tp_dist = MAX_TP_ATR * atr
+
         if decision == "BUY":
-            max_sl = entry - MAX_SL_PIPS * PIP_VALUE
-            max_tp = entry + MAX_TP_PIPS * PIP_VALUE
-            if sl is None or sl >= entry or sl < max_sl:
-                sl = max_sl
-            if tp is None or tp <= entry or tp > max_tp:
-                tp = max_tp
+            if sl is None or sl >= entry:
+                sl = entry - 1.5 * atr
+            sl_dist = entry - sl
+            if sl_dist < min_sl_dist: sl = entry - min_sl_dist
+            if sl_dist > max_sl_dist: sl = entry - max_sl_dist
+            if tp is None or tp <= entry:
+                tp = entry + 2.0 * (entry - sl)
+            tp_dist = tp - entry
+            if tp_dist < min_tp_dist: tp = entry + min_tp_dist
+            if tp_dist > max_tp_dist: tp = entry + max_tp_dist
             rr = (tp - entry) / (entry - sl)
         else:
-            max_sl = entry + MAX_SL_PIPS * PIP_VALUE
-            max_tp = entry - MAX_TP_PIPS * PIP_VALUE
-            if sl is None or sl <= entry or sl > max_sl:
-                sl = max_sl
-            if tp is None or tp >= entry or tp < max_tp:
-                tp = max_tp
+            if sl is None or sl <= entry:
+                sl = entry + 1.5 * atr
+            sl_dist = sl - entry
+            if sl_dist < min_sl_dist: sl = entry + min_sl_dist
+            if sl_dist > max_sl_dist: sl = entry + max_sl_dist
+            if tp is None or tp >= entry:
+                tp = entry - 2.0 * (sl - entry)
+            tp_dist = entry - tp
+            if tp_dist < min_tp_dist: tp = entry - min_tp_dist
+            if tp_dist > max_tp_dist: tp = entry - max_tp_dist
             rr = (entry - tp) / (sl - entry)
 
-        if rr < 1.0 or rr > 5.0:
-            print(f"  skipped: unreasonable R:R {rr:.2f}")
+        if rr < 1.5 or rr > 6.0:
+            print(f"  skipped: R:R {rr:.2f} outside [1.5, 6.0]")
+            skipped_rr += 1
             time.sleep(SLEEP_BETWEEN_CALLS)
             continue
 
         out = simulate_trade(cand["ts"], decision, entry, sl, tp, m5_list)
-        print(f"  -> {out['out']} | exit={out['exit']:.2f} | pnl=${out['pnl']:+.2f}")
+        print(f"  -> {out['out']} | exit={out['exit']:.2f} | pnl=${out['pnl']:+.2f} | rr={rr:.2f}")
         trades.append({"ts": cand["ts"], "decision": decision, "pattern": pattern,
                        "conf": conf, "entry": entry, "sl": sl, "tp": tp,
-                       "outcome": out["out"], "pnl": out["pnl"]})
+                       "outcome": out["out"], "pnl": out["pnl"], "rr": rr})
         time.sleep(SLEEP_BETWEEN_CALLS)
 
     print("\n" + "=" * 60)
-    print("VISION AI BACKTEST RESULTS")
+    print("VISION AI BACKTEST RESULTS (ATR SL/TP + CONF>=70)")
     print("=" * 60)
     print(f"AI calls: {ai_calls} | errors: {ai_errors}")
+    print(f"Skips -> conf: {skipped_conf}, trend: {skipped_trend}, rr: {skipped_rr}")
     print(f"Valid trades: {len(trades)}")
     wins = [t for t in trades if t["outcome"] == "TP"]
     losses = [t for t in trades if t["outcome"] == "SL"]
@@ -365,6 +443,9 @@ def main():
     print(f"TP: {len(wins)} | SL: {len(losses)} | Timeout: {len(timeouts)}")
     if trades:
         print(f"Win rate (positive PnL): {sum(1 for t in trades if t['pnl'] > 0)/len(trades)*100:.1f}%")
+        avg_win = sum(t["pnl"] for t in trades if t["pnl"] > 0) / max(1, sum(1 for t in trades if t["pnl"] > 0))
+        avg_loss = sum(t["pnl"] for t in trades if t["pnl"] <= 0) / max(1, sum(1 for t in trades if t["pnl"] <= 0))
+        print(f"Avg win: ${avg_win:+.2f} | Avg loss: ${avg_loss:+.2f} | Avg R:R: {sum(t['rr'] for t in trades)/len(trades):.2f}")
 
     equity = STARTING_CAPITAL
     peak = equity
@@ -393,7 +474,7 @@ def main():
     print("\nLast 10 trades:")
     for t in trades[-10:]:
         ts_str = datetime.fromtimestamp(t["ts"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-        print(f"  {ts_str} {t['decision']:4s} {t['pattern']:12s} {t['outcome']:7s} ${t['pnl']:+.2f}")
+        print(f"  {ts_str} {t['decision']:4s} {t['pattern']:12s} {t['outcome']:7s} ${t['pnl']:+.2f} (rr={t['rr']:.2f})")
 
 if __name__ == "__main__":
     main()

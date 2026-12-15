@@ -121,24 +121,41 @@ def render_chart(h1_window, supports, resistances, current_close):
     return buf.getvalue()
 
 def call_gemini(prompt, img_bytes):
-    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+    # UPDATED: current Gemini models (per API error message)
+    models = [
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash",
+    ]
+    payload = {
+        "contents": [{"parts": [
+            {"text": prompt},
+            {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(img_bytes).decode()}}
+        ]}],
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 400}
+    }
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
-        payload = {
-            "contents": [{"parts": [
-                {"text": prompt},
-                {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(img_bytes).decode()}}
-            ]}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 400}
-        }
-        r = requests.post(url, json=payload, timeout=60)
-        if r.status_code == 200:
-            data = r.json()
+        for attempt in range(2):
             try:
-                return data["candidates"][0]["content"]["parts"][0]["text"]
-            except Exception:
-                return None
-        print(f"Gemini model {model} failed HTTP {r.status_code}: {r.text[:200]}")
+                r = requests.post(url, json=payload, timeout=60)
+            except Exception as e:
+                print(f"Gemini {model} network error: {e}")
+                break
+            if r.status_code == 200:
+                data = r.json()
+                try:
+                    return data["candidates"][0]["content"]["parts"][0]["text"]
+                except Exception:
+                    return None
+            if r.status_code == 429:
+                print(f"Gemini {model} rate limited (429), waiting 15s...")
+                time.sleep(15)
+                continue
+            print(f"Gemini model {model} failed HTTP {r.status_code}: {r.text[:200]}")
+            break
     return None
 
 def call_groq(prompt, img_bytes):

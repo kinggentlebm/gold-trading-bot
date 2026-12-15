@@ -13,7 +13,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install dependencies
-        run: pip install requests pandas mplfinance matplotlib
+        run: pip install requests pandas mplfinance matplotlib six
       - name: Run Vision Backtest
         env:
           AI_PROVIDER: ${{ secrets.AI_PROVIDER }}

@@ -11,8 +11,8 @@ SYMBOL = "XAUUSD"
 REST = "https://api.gateio.ws/api/v4"
 
 AI_PROVIDER = os.environ.get("AI_PROVIDER", "gemini").lower()
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
 
 CONTRACT_SIZE = 100.0
@@ -20,7 +20,6 @@ LOT_SIZE = 0.01
 OZ = LOT_SIZE * CONTRACT_SIZE
 SPREAD_PER_OZ = 0.10
 STARTING_CAPITAL = 100.0
-LEVERAGE = 500.0
 
 SMA_LEN_1H = 20
 SNR_LOOKBACK = 100
@@ -29,15 +28,17 @@ SNR_CLUSTER_TOL = 0.005
 SNR_MIN_TOUCHES = 2
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
-FALLBACK_SL_PIPS = 50
-FALLBACK_TP_PIPS = 100
+
+MAX_SL_PIPS = 50
+MAX_TP_PIPS = 100
 PIP_VALUE = 0.10
 
-MAX_CANDIDATES = 80
-SAMPLE_DAYS = 60
+MAX_CANDIDATES = 15          # fast run
+SAMPLE_DAYS = 30
 ENTRY_COOLDOWN_HOURS = 4
 MAX_HOLD_HOURS = 48
-SLEEP_BETWEEN_CALLS = 3
+SLEEP_BETWEEN_CALLS = 8
+REQUEST_TIMEOUT = 30
 
 NFP_DATES = ["2024-09-06","2024-10-04","2024-11-01","2024-12-06",
              "2025-01-03","2025-02-07","2025-03-07","2025-04-04",
@@ -120,15 +121,29 @@ def render_chart(h1_window, supports, resistances, current_close):
     plt.close(fig)
     return buf.getvalue()
 
+GEMINI_MODEL = None
+
+def probe_gemini_model():
+    candidates = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-2.5-flash"]
+    tiny_payload = {"contents": [{"parts": [{"text": "Reply with OK"}]}]}
+    for model in candidates:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+        try:
+            r = requests.post(url, json=tiny_payload, timeout=REQUEST_TIMEOUT)
+            if r.status_code == 200:
+                print(f"✅ Using Gemini model: {model}")
+                return model
+            else:
+                print(f"❌ Probe {model}: HTTP {r.status_code}")
+        except Exception as e:
+            print(f"❌ Probe {model} error: {e}")
+    return None
+
 def call_gemini(prompt, img_bytes):
-    # UPDATED: current Gemini models (per API error message)
-    models = [
-        "gemini-3.8-flash",
-        "gemini-3.5-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-2.5-flash",
-    ]
+    global GEMINI_MODEL
+    if not GEMINI_MODEL:
+        return None
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
     payload = {
         "contents": [{"parts": [
             {"text": prompt},
@@ -136,26 +151,24 @@ def call_gemini(prompt, img_bytes):
         ]}],
         "generationConfig": {"temperature": 0.2, "maxOutputTokens": 400}
     }
-    for model in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
-        for attempt in range(2):
+    for attempt in range(2):
+        try:
+            r = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+        except Exception as e:
+            print(f"Gemini network error: {e}")
+            return None
+        if r.status_code == 200:
+            data = r.json()
             try:
-                r = requests.post(url, json=payload, timeout=60)
-            except Exception as e:
-                print(f"Gemini {model} network error: {e}")
-                break
-            if r.status_code == 200:
-                data = r.json()
-                try:
-                    return data["candidates"][0]["content"]["parts"][0]["text"]
-                except Exception:
-                    return None
-            if r.status_code == 429:
-                print(f"Gemini {model} rate limited (429), waiting 15s...")
-                time.sleep(15)
-                continue
-            print(f"Gemini model {model} failed HTTP {r.status_code}: {r.text[:200]}")
-            break
+                return data["candidates"][0]["content"]["parts"][0]["text"]
+            except Exception:
+                return None
+        if r.status_code == 429:
+            print("Gemini 429 rate limit, waiting 20s...")
+            time.sleep(20)
+            continue
+        print(f"Gemini HTTP {r.status_code}: {r.text[:200]}")
+        return None
     return None
 
 def call_groq(prompt, img_bytes):
@@ -170,7 +183,7 @@ def call_groq(prompt, img_bytes):
         "temperature": 0.2
     }
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-    r = requests.post(url, headers=headers, json=payload, timeout=60)
+    r = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
     r.raise_for_status()
     data = r.json()
     try:
@@ -245,11 +258,21 @@ Return ONLY JSON, no markdown:
 """
 
 def main():
-    if AI_PROVIDER == "gemini" and not GEMINI_API_KEY:
-        print("ERROR: AI_PROVIDER=gemini but GEMINI_API_KEY missing.")
-        return
-    if AI_PROVIDER == "groq" and not GROQ_API_KEY:
-        print("ERROR: AI_PROVIDER=groq but GROQ_API_KEY missing.")
+    global GEMINI_MODEL
+    if AI_PROVIDER == "gemini":
+        if not GEMINI_API_KEY:
+            print("ERROR: GEMINI_API_KEY missing.")
+            return
+        GEMINI_MODEL = probe_gemini_model()
+        if not GEMINI_MODEL:
+            print("ERROR: No working Gemini model found.")
+            return
+    elif AI_PROVIDER == "groq":
+        if not GROQ_API_KEY:
+            print("ERROR: GROQ_API_KEY missing.")
+            return
+    else:
+        print("ERROR: Unknown AI_PROVIDER")
         return
 
     print(f"Provider: {AI_PROVIDER} | Capital: ${STARTING_CAPITAL} | Lot: {LOT_SIZE} ({OZ} oz)")
@@ -358,17 +381,22 @@ def main():
         except Exception:
             sl = tp = None
 
+        # Clamp AI SL/TP to safe max pips so AI can't send -$27 stops
         if decision == "BUY":
-            if sl is None or sl >= entry:
-                sl = entry - FALLBACK_SL_PIPS * PIP_VALUE
-            if tp is None or tp <= entry:
-                tp = entry + FALLBACK_TP_PIPS * PIP_VALUE
+            max_sl = entry - MAX_SL_PIPS * PIP_VALUE
+            max_tp = entry + MAX_TP_PIPS * PIP_VALUE
+            if sl is None or sl >= entry or sl < max_sl:
+                sl = max_sl
+            if tp is None or tp <= entry or tp > max_tp:
+                tp = max_tp
             rr = (tp - entry) / (entry - sl)
         else:
-            if sl is None or sl <= entry:
-                sl = entry + FALLBACK_SL_PIPS * PIP_VALUE
-            if tp is None or tp >= entry:
-                tp = entry - FALLBACK_TP_PIPS * PIP_VALUE
+            max_sl = entry + MAX_SL_PIPS * PIP_VALUE
+            max_tp = entry - MAX_TP_PIPS * PIP_VALUE
+            if sl is None or sl <= entry or sl > max_sl:
+                sl = max_sl
+            if tp is None or tp >= entry or tp < max_tp:
+                tp = max_tp
             rr = (entry - tp) / (sl - entry)
 
         if rr < 1.0 or rr > 5.0:

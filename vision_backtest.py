@@ -10,21 +10,24 @@ from datetime import datetime, timezone
 SYMBOL = os.environ.get("SYMBOL", "XAUUSD")
 REST = "https://api.gateio.ws/api/v4"
 
-AI_PROVIDER = os.environ.get("AI_PROVIDER", "groq").lower()
+# Provider keys (both can be used with automatic fallback)
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "")
+GROQ_MODEL_SECRET = os.environ.get("GROQ_MODEL", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
 
 STARTING_CAPITAL = float(os.environ.get("STARTING_CAPITAL", "10.0"))
 
+# Gate.io XAUUSD CFD specs (from your screenshots)
 CONTRACT_SIZE = 100.0
 LOT_SIZE = 0.01
-OZ = LOT_SIZE * CONTRACT_SIZE
+OZ = LOT_SIZE * CONTRACT_SIZE          # 1 oz minimum
 SPREAD_PER_OZ = 0.10
 LEVERAGE = float(os.environ.get("LEVERAGE", "500.0"))
 STOP_OUT_LEVEL = 0.50
 
+# King strategy parameters
 SMA_LEN_1H = 20
 SNR_LOOKBACK = 100
 SNR_SWING_WIN = 3
@@ -38,14 +41,17 @@ MIN_SL_ATR = 0.8
 MAX_SL_ATR = 2.5
 MIN_TP_ATR = 1.5
 MAX_TP_ATR = 5.0
-MIN_CONFIDENCE = 70
+MIN_CONFIDENCE = 65
 
-MAX_CANDIDATES = 30
+# FIXED: 15 candidates + 20s sleep avoids Groq/Gemini free-tier 429
+MAX_CANDIDATES = 15
 SAMPLE_DAYS = 30
 ENTRY_COOLDOWN_HOURS = 4
 MAX_HOLD_HOURS = 48
-SLEEP_BETWEEN_CALLS = 8
+SLEEP_BETWEEN_CALLS = 20
 REQUEST_TIMEOUT = 30
+MAX_RETRIES_PER_PROVIDER = 2
+RETRY_SLEEP = 20
 
 ARTIFACT_DIR = "artifacts"
 os.makedirs(ARTIFACT_DIR, exist_ok=True)
@@ -180,35 +186,53 @@ def render_trade_chart(h1_window, supports, resistances, trade, out_path):
     plt.close(fig)
     return out_path
 
-GROQ_MODEL_ACTIVE = None
+# ================= AI PROVIDERS =================
+WORKING_PROVIDER = None
+WORKING_MODEL = None
 
-def probe_groq_model():
-    candidates = []
-    if GROQ_MODEL: candidates.append(GROQ_MODEL)
-    candidates.extend([
-        "qwen/qwen3.8-27b","qwen/qwen3.6-27b",
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "meta-llama/llama-4-maverick-17b-128e-instruct",
-    ])
-    for model in candidates:
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        payload = {"model": model, "messages": [{"role": "user", "content": "Reply OK"}], "max_tokens": 5}
-        headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-        try:
-            r = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
-            if r.status_code == 200:
-                print(f"✅ Using Groq model: {model}")
-                return model
-            else:
-                print(f"❌ Probe {model}: HTTP {r.status_code}")
-        except Exception as e:
-            print(f"❌ Probe {model} error: {e}")
-    return None
+def probe_providers():
+    global WORKING_PROVIDER, WORKING_MODEL
+    # Try Groq first if key exists
+    if GROQ_API_KEY:
+        groq_models = []
+        if GROQ_MODEL_SECRET: groq_models.append(GROQ_MODEL_SECRET)
+        groq_models += ["qwen/qwen3.8-27b","qwen/qwen3.6-27b",
+                        "meta-llama/llama-4-scout-17b-16e-instruct",
+                        "meta-llama/llama-4-maverick-17b-128e-instruct"]
+        for m in groq_models:
+            try:
+                r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                                  headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+                                  json={"model": m, "messages": [{"role":"user","content":"Reply OK"}], "max_tokens": 5},
+                                  timeout=REQUEST_TIMEOUT)
+                if r.status_code == 200:
+                    print(f"✅ Groq OK: {m}")
+                    WORKING_PROVIDER = "groq"; WORKING_MODEL = m
+                    return
+                else:
+                    print(f"❌ Groq probe {m}: HTTP {r.status_code}")
+            except Exception as e:
+                print(f"❌ Groq probe {m} err: {e}")
+    # Fallback to Gemini
+    if GEMINI_API_KEY:
+        gem_models = ["gemini-3.5-flash-lite","gemini-3.8-flash","gemini-3.5-flash","gemini-3.6-flash"]
+        for m in gem_models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
+            try:
+                r = requests.post(url, json={"contents":[{"parts":[{"text":"Reply OK"}]}]}, timeout=REQUEST_TIMEOUT)
+                if r.status_code == 200:
+                    print(f"✅ Gemini OK: {m}")
+                    WORKING_PROVIDER = "gemini"; WORKING_MODEL = m
+                    return
+                else:
+                    print(f"❌ Gemini probe {m}: HTTP {r.status_code}")
+            except Exception as e:
+                print(f"❌ Gemini probe {m} err: {e}")
 
-def call_groq(prompt, img_bytes):
+def call_groq_raw(prompt, img_bytes):
     url = "https://api.groq.com/openai/v1/chat/completions"
     payload = {
-        "model": GROQ_MODEL_ACTIVE,
+        "model": WORKING_MODEL,
         "messages": [{"role": "user", "content": [
             {"type": "text", "text": prompt},
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{base64.b64encode(img_bytes).decode()}"}}
@@ -216,14 +240,75 @@ def call_groq(prompt, img_bytes):
         "max_tokens": 400, "temperature": 0.2
     }
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-    for _ in range(2):
-        r = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
-        if r.status_code == 200:
-            try: return r.json()["choices"][0]["message"]["content"]
-            except: return None
-        if r.status_code == 429:
-            print("Groq 429, waiting 15s..."); time.sleep(15); continue
-        print(f"Groq HTTP {r.status_code}: {r.text[:200]}"); return None
+    for attempt in range(MAX_RETRIES_PER_PROVIDER):
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
+            if r.status_code == 200:
+                return r.json()["choices"][0]["message"]["content"]
+            if r.status_code == 429:
+                print(f"  Groq 429, retry {attempt+1}/{MAX_RETRIES_PER_PROVIDER} in {RETRY_SLEEP}s...")
+                time.sleep(RETRY_SLEEP); continue
+            print(f"  Groq HTTP {r.status_code}: {r.text[:150]}")
+            return None
+        except Exception as e:
+            print(f"  Groq err: {e}")
+            time.sleep(RETRY_SLEEP)
+    return None
+
+def call_gemini_raw(prompt, img_bytes):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{WORKING_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    payload = {
+        "contents": [{"parts": [
+            {"text": prompt},
+            {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(img_bytes).decode()}}
+        ]}],
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 400}
+    }
+    for attempt in range(MAX_RETRIES_PER_PROVIDER):
+        try:
+            r = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+            if r.status_code == 200:
+                return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            if r.status_code == 429:
+                print(f"  Gemini 429, retry {attempt+1}/{MAX_RETRIES_PER_PROVIDER} in {RETRY_SLEEP}s...")
+                time.sleep(RETRY_SLEEP); continue
+            print(f"  Gemini HTTP {r.status_code}: {r.text[:150]}")
+            return None
+        except Exception as e:
+            print(f"  Gemini err: {e}")
+            time.sleep(RETRY_SLEEP)
+    return None
+
+def ask_vision(prompt, img_bytes):
+    global WORKING_PROVIDER, WORKING_MODEL
+    if WORKING_PROVIDER == "groq":
+        text = call_groq_raw(prompt, img_bytes)
+        if text: return text
+        # Fallback to Gemini if Groq fails (if key available)
+        if GEMINI_API_KEY:
+            print("  Falling back to Gemini...")
+            for m in ["gemini-3.5-flash-lite","gemini-3.8-flash","gemini-3.5-flash"]:
+                WORKING_MODEL = m
+                text = call_gemini_raw(prompt, img_bytes)
+                if text:
+                    WORKING_PROVIDER = "gemini"
+                    print(f"  Switched to Gemini model: {m}")
+                    return text
+        return None
+    elif WORKING_PROVIDER == "gemini":
+        text = call_gemini_raw(prompt, img_bytes)
+        if text: return text
+        if GROQ_API_KEY:
+            print("  Falling back to Groq...")
+            for m in [GROQ_MODEL_SECRET, "qwen/qwen3.8-27b", "meta-llama/llama-4-scout-17b-16e-instruct"]:
+                if not m: continue
+                WORKING_MODEL = m
+                text = call_groq_raw(prompt, img_bytes)
+                if text:
+                    WORKING_PROVIDER = "groq"
+                    print(f"  Switched to Groq model: {m}")
+                    return text
+        return None
     return None
 
 def parse_ai_json(text):
@@ -268,8 +353,7 @@ def simulate_at_capital(trade_signals, m5_list, cap, leverage=LEVERAGE, oz=OZ):
     max_dd = 0.0
     taken = []
     for sig in trade_signals:
-        if equity <= 0.50:
-            break
+        if equity <= 0.50: break
         entry = sig["entry"]; sl = sig["sl"]; tp = sig["tp"]; decision = sig["decision"]
         margin = (entry * oz) / leverage
         if margin * 1.05 > equity:
@@ -304,14 +388,19 @@ def simulate_at_capital(trade_signals, m5_list, cap, leverage=LEVERAGE, oz=OZ):
             "max_dd": max_dd, "trades": taken}
 
 def main():
-    global GROQ_MODEL_ACTIVE
-    if not GROQ_API_KEY:
-        print("ERROR: GROQ_API_KEY missing."); return
-    GROQ_MODEL_ACTIVE = probe_groq_model()
-    if not GROQ_MODEL_ACTIVE:
-        print("ERROR: no working Groq vision model."); return
+    global WORKING_PROVIDER, WORKING_MODEL
+    if not GROQ_API_KEY and not GEMINI_API_KEY:
+        print("ERROR: both GROQ_API_KEY and GEMINI_API_KEY missing."); return
 
+    probe_providers()
+    if not WORKING_PROVIDER:
+        print("ERROR: no working vision model found."); return
+
+    print(f"Active: {WORKING_PROVIDER} / {WORKING_MODEL}")
     print(f"Symbol: {SYMBOL} | Capital: ${STARTING_CAPITAL} | Lot: {LOT_SIZE} ({OZ} oz) | Lev: {LEVERAGE}x")
+
+    tg(f"🤖 Vision Backtest starting\n`{SYMBOL}` | Capital `${STARTING_CAPITAL}` | Candidates `{MAX_CANDIDATES}`\nProvider: `{WORKING_PROVIDER}`")
+
     h1 = fetch_tradfi(SYMBOL, "1h", 4000)
     m5 = fetch_tradfi(SYMBOL, "5m", 48000)
     print(f"Loaded {len(h1)} 1H | {len(m5)} 5m")
@@ -361,7 +450,7 @@ def main():
             img_bytes = render_chart(cand["h1_window"], cand["supports"], cand["resistances"], cand["close"])
         except Exception as e:
             print(f"  chart error: {e}"); ai_errors += 1; continue
-        text = call_groq(build_prompt(cand), img_bytes)
+        text = ask_vision(build_prompt(cand), img_bytes)
         parsed = parse_ai_json(text)
         if not parsed:
             print(f"  invalid JSON: {(text or '')[:100]}"); ai_errors += 1
@@ -370,7 +459,7 @@ def main():
         conf = parsed.get("confidence", 0)
         pattern = parsed.get("pattern", "none")
         reason = parsed.get("reason", "")
-        print(f"  AI: {decision} conf={conf} pattern={pattern}")
+        print(f"  AI: {decision} conf={conf} pattern={pattern} | {reason[:100]}")
 
         entry = cand["close"]
         atr = cand["atr"] if cand["atr"] and cand["atr"] > 0 else entry * 0.005
@@ -410,7 +499,6 @@ def main():
                 print(f"  skipped: R:R {rr:.2f} outside [1.5, 6.0]")
                 valid = False
 
-        # Render the trade chart for every valid setup (whether $10 can afford it or not)
         if valid:
             trade_signals.append({"idx": idx+1, "ts": cand["ts"], "decision": decision,
                                   "entry": entry, "sl": sl, "tp": tp, "pattern": pattern,
@@ -433,7 +521,6 @@ def main():
     print(f"\n=== AI DONE: {len(trade_signals)} valid trade signals, {ai_errors} AI errors ===")
     print(f"Charts saved to `{ARTIFACT_DIR}/` and sent to Telegram.\n")
 
-    # Capital scaling test
     print("=== CAPITAL SCALING (real Gate CFD: 1 oz min lot, 500x lev, 50% stop-out) ===")
     print(f"{'Capital':>8} {'Taken':>6} {'TP':>3} {'SL':>3} {'SO':>3} {'TO':>3} {'SkipM':>6} {'Final':>10} {'Return%':>9} {'MaxDD%':>8}")
     for cap in [10, 20, 50, 100, 500, 1000]:
@@ -446,12 +533,13 @@ def main():
         taken = tp + sl + so + to
         print(f"${cap:>7} {taken:>6} {tp:>3} {sl:>3} {so:>3} {to:>3} {sk:>6} ${res['final']:>9.2f} {res['return_pct']:>+8.1f}% {res['max_dd']:>7.1f}%")
 
-    # Detailed result at $10
     print(f"\n=== YOUR $10 RESULT ===")
     res10 = simulate_at_capital(trade_signals, m5_list, 10.0)
     print(f"Final: ${res10['final']:.2f} | Return: {res10['return_pct']:+.1f}% | Max DD: {res10['max_dd']:.1f}%")
     for t in res10["trades"]:
         print(f"  {t.get('outcome')} pnl=${t.get('pnl', 0):+.2f} equity=${t.get('equity_after', 0):.2f}")
+
+    tg(f"✅ Vision Backtest done\nValid signals: `{len(trade_signals)}`\n$10 result: `${res10['final']:.2f}` ({res10['return_pct']:+.1f}%)\nCheck charts in Telegram & Artifacts.")
 
 if __name__ == "__main__":
     main()

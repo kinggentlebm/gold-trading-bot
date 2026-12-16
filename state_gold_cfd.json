@@ -1,4 +1,14 @@
 {
-  "position": null,
+  "position": {
+    "pair": "XAUUSD",
+    "dir": "long",
+    "entry": 3677.41,
+    "sl": 3658.70887875,
+    "tp": 3724.7542857142857,
+    "zone": 3662.37125,
+    "zone_tp": 3724.7542857142857,
+    "phase": "initial",
+    "trail_distance": 18.701121249999687
+  },
   "last_heartbeat": 1797401377.0454078
 }

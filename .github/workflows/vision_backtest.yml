@@ -25,9 +25,9 @@ jobs:
         run: pip install requests pandas mplfinance matplotlib six
       - name: Run Vision Backtest
         env:
-          AI_PROVIDER: ${{ secrets.AI_PROVIDER }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GROQ_MODEL: ${{ secrets.GROQ_MODEL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           STARTING_CAPITAL: ${{ github.event.inputs.starting_capital }}

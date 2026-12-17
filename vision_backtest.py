@@ -17,13 +17,16 @@ TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
 STARTING_CAPITAL = float(os.environ.get("STARTING_CAPITAL", "10.0"))
 
+# ===== BITGET XAUUSD.s SPECS =====
 CONTRACT_SIZE = 100.0
 LOT_SIZE = 0.01
 OZ = LOT_SIZE * CONTRACT_SIZE
 SPREAD_PER_OZ = 0.27
 LEVERAGE = 2000.0
 STOP_OUT_LEVEL = 0.50
+MIN_EQUITY = 2.0          # skip all remaining trades below this
 
+# ===== KING SCALPER RULES =====
 SMA_LEN_1H = 20
 SNR_LOOKBACK = 100
 SNR_SWING_WIN = 3
@@ -31,17 +34,19 @@ SNR_CLUSTER_TOL = 0.005
 SNR_MIN_TOUCHES = 2
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
-MAX_ZONE_DIST_PIPS = 3
-SL_PIPS = 20
-TP_PIPS = 40
+
+SL_PIPS = 15              # $1.50
+TP_PIPS = 30              # $3.00
 PIP_VALUE = 0.10
-MAX_HOLD_MINUTES = 120
-MIN_CONFIDENCE = 65
-MAX_CANDIDATES = 15
-SAMPLE_DAYS = 30
+MAX_HOLD_MINUTES = 120    # 2h time stop
+MIN_CONFIDENCE = 80       # stricter than before
+
+MAX_ZONE_DIST_PIPS = 10   # looser than 3-8 so we get more samples
+MAX_CANDIDATES = 40
+SAMPLE_DAYS = 90
 ENTRY_COOLDOWN_HOURS = 4
 SLEEP_BETWEEN_CALLS = 20
-REQUEST_TIMEOUT = 30
+REQUEST_TIMEOUT = 45
 MAX_RETRIES_PER_PROVIDER = 2
 RETRY_SLEEP = 20
 
@@ -126,21 +131,42 @@ def detect_zones(candles, side):
             clusters.append([s])
     return [sum(c)/len(c) for c in clusters if len(c) >= SNR_MIN_TOUCHES]
 
-def render_15m_chart(m15_window, supports, resistances, current_price, zone, trend, ts):
-    df = pd.DataFrame(m15_window[-120:]).copy()
-    df["t"] = pd.to_datetime(df["t"], unit="s", utc=True)
-    df = df.set_index("t").rename(columns={"o":"Open","h":"High","l":"Low","c":"Close"})
+def compute_atr(candles, n=14):
+    if len(candles) < n + 1: return None
+    trs = []
+    for k in range(1, len(candles)):
+        c = candles[k]
+        prev = candles[k-1]["c"]
+        trs.append(max(c["h"]-c["l"], abs(c["h"]-prev), abs(c["l"]-prev)))
+    return sum(trs[-n:]) / n
+
+def render_multiframe(m4h, m1h, m15, supports, resistances, entry, decision, ts):
+    """3-panel image: 4H | 1H | 15m with zones + HH/HL annotations."""
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+    panels = [(m4h, f"4H Trend", True), (m1h, f"1H Zones", True), (m15, f"15m Entry", True)]
+    for ax, (data, title, show_zones) in zip(axes, panels):
+        if not data or len(data) < 5: continue
+        d = data[-60:]
+        idx = range(len(d))
+        for i, c in enumerate(d):
+            color = "green" if c["c"] >= c["o"] else "red"
+            ax.plot([i, i], [c["l"], c["h"]], color=color, linewidth=0.6)
+            ax.plot([i-0.3, i+0.3], [c["o"], c["o"]], color=color, linewidth=0.6)
+            ax.plot([i-0.3, i+0.3], [c["c"], c["c"]], color=color, linewidth=0.6)
+            ax.plot([i-0.3, i+0.3], [c["c"], c["c"]], color=color, linewidth=1.2)
+        if show_zones and title.startswith("1H"):
+            for s in supports[-3:]:
+                ax.axhline(s, color="green", linestyle=":", linewidth=1, alpha=0.7)
+            for r in resistances[-3:]:
+                ax.axhline(r, color="red", linestyle=":", linewidth=1, alpha=0.7)
+        if title.startswith("15m"):
+            ax.axhline(entry, color="blue", linewidth=1.5, linestyle="-")
+        ax.set_title(title, fontsize=10)
+        ax.set_xticks([])
+        ax.grid(alpha=0.15)
+    fig.suptitle(f"{SYMBOL} @ {datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} | Zone touch @ {entry:.2f}", fontsize=11)
     buf = io.BytesIO()
-    fig, axes = mpf.plot(df[["Open","High","Low","Close"]], type="candle", style="yahoo",
-                         returnfig=True, figsize=(10, 5),
-                         title=f"{SYMBOL} 15m | 1H trend={trend} | Touch @ {zone:.2f} | {datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
-    ax = axes[0]
-    for s in supports[-3:]:
-        ax.axhline(s, color="green", linestyle=":", linewidth=1.2, alpha=0.8)
-    for r in resistances[-3:]:
-        ax.axhline(r, color="red", linestyle=":", linewidth=1.2, alpha=0.8)
-    ax.axhline(current_price, color="blue", linestyle="-", linewidth=1.2)
-    fig.savefig(buf, format="png", dpi=80, bbox_inches="tight")
+    fig.savefig(buf, format="png", dpi=75, bbox_inches="tight")
     plt.close(fig)
     return buf.getvalue()
 
@@ -150,7 +176,7 @@ def render_trade_chart(m15_window, supports, resistances, trade, out_path):
     df = df.set_index("t").rename(columns={"o":"Open","h":"High","l":"Low","c":"Close"})
     fig, axes = mpf.plot(df[["Open","High","Low","Close"]], type="candle", style="yahoo",
                          returnfig=True, figsize=(10, 5),
-                         title=f"{SYMBOL} {trade['decision']} | Entry {trade['entry']:.2f} | RR 1:2")
+                         title=f"{SYMBOL} {trade['decision']} | Entry {trade['entry']:.2f} | SL/TP 15/30 pips")
     ax = axes[0]
     ax.axhline(trade["entry"], color="blue", linestyle="-", linewidth=1.5, label=f"Entry {trade['entry']:.2f}")
     ax.axhline(trade["sl"], color="red", linestyle="--", linewidth=1.5, label=f"SL {trade['sl']:.2f}")
@@ -169,8 +195,7 @@ def probe_providers():
         models = []
         if GROQ_MODEL_SECRET: models.append(GROQ_MODEL_SECRET)
         models += ["qwen/qwen3.8-27b","qwen/qwen3.6-27b",
-                   "meta-llama/llama-4-scout-17b-16e-instruct",
-                   "meta-llama/llama-4-maverick-17b-128e-instruct"]
+                   "meta-llama/llama-4-scout-17b-16e-instruct"]
         for m in models:
             try:
                 r = requests.post("https://api.groq.com/openai/v1/chat/completions",
@@ -198,7 +223,7 @@ def call_groq_raw(prompt, img_bytes):
             {"type":"text","text":prompt},
             {"type":"image_url","image_url":{"url":f"data:image/png;base64,{base64.b64encode(img_bytes).decode()}"}}
         ]}],
-        "max_tokens":400,"temperature":0.2
+        "max_tokens":500,"temperature":0.15
     }
     headers = {"Authorization":f"Bearer {GROQ_API_KEY}","Content-Type":"application/json"}
     for _ in range(MAX_RETRIES_PER_PROVIDER):
@@ -213,7 +238,7 @@ def call_gemini_raw(prompt, img_bytes):
     payload = {"contents":[{"parts":[
         {"text":prompt},
         {"inline_data":{"mime_type":"image/png","data":base64.b64encode(img_bytes).decode()}}
-    ]}],"generationConfig":{"temperature":0.2,"maxOutputTokens":400}}
+    ]}],"generationConfig":{"temperature":0.15,"maxOutputTokens":500}}
     for _ in range(MAX_RETRIES_PER_PROVIDER):
         r = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
         if r.status_code == 200:
@@ -255,32 +280,41 @@ def parse_ai_json(text):
     except: return None
 
 def build_prompt(cand):
-    return f"""You are an expert King GBM scalper trader analyzing a XAUUSD 15m chart with 1H SNR zones.
-Context:
-- Current price just touched 1H {cand['touched'][0]} at {cand['zone']:.2f}
-- Current 15m close: {cand['entry']:.2f} (distance to zone: {cand['dist_pips']:.1f} pips)
-- 1H trend: {cand['trend']}
-- Green dotted = 1H support zones | Red dotted = 1H resistance zones | Blue solid = current price
+    return f"""You are King GBM, a scalper who reads multi-timeframe charts like a human.
 
-Rules:
-1. LOOK LEFT: RBS/SBR?
-2. STRONG vs WEAK SNR: 2+ rejections = strong.
-3. TREND: HH/HL up, LH/LL down.
-4. PATTERNS: Double Top/Bottom, H&S, Inverse H&S, Triangle, Wedge, Flag, Pennant, Trendline.
-5. SCALPER ENTRY: BUY strong Support in uptrend, SELL strong Resistance in downtrend, only if price is AT the zone.
-6. Target 15-30 pips, stop tight below/above zone. If unclear return WAIT.
+You are looking at 3 panels: LEFT=4H trend context, MIDDLE=1H SNR zones (green support, red resistance), RIGHT=15m entry chart with current price (blue line) touching 1H {cand['touched'][0]} @ {cand['zone']:.2f}.
 
-Return ONLY JSON:
-{{"decision":"BUY"|"SELL"|"WAIT","confidence":0-100,"pattern":"double_bottom"|"double_top"|"h_and_s"|"ih_and_s"|"trendline"|"rbs"|"sbr"|"triangle"|"wedge"|"flag"|"none","reason":"short"}}
+Setup:
+- 1H trend (SMA20): {cand['trend']}
+- 15m close (entry candidate): {cand['entry']:.2f}
+- Distance from zone: {cand['dist_pips']:.1f} pips
+- 15m ATR(14): {cand['atr']:.2f}
+
+King GBM scalper checklist — you MUST verify ALL of these:
+1. 4H context: Is the 4H making HH/HL (uptrend) or LH/LL (downtrend)? Does the 1H trade direction align with 4H?
+2. 1H SNR: Does the zone have 2+ clear wicks rejecting (strong)? Or is it a first touch (weak)?
+3. RBS / SBR: Was this zone previously opposite-type (flip)? That makes it stronger.
+4. Trendline: Can you see a clean ascending/descending trendline being respected, or a breakout?
+5. Chart pattern at 15m: Do you see Double Bottom, Double Top, Head & Shoulders, Inverse H&S, Wedge, Flag, Pennant, Triangle?
+6. 15m trigger: Is the current 15m candle a clear rejection (long wick / engulfing) at the zone, or just passing through?
+7. Direction: BUY only if 1H uptrend + strong support + bullish 15m trigger. SELL only if 1H downtrend + strong resistance + bearish 15m trigger.
+8. Confidence: Be HONEST. If any of the above is unclear, return WAIT with low confidence. Return BUY/SELL only when setup is textbook clean (confidence 80+).
+
+Target: 15 pip SL, 30 pip TP, 2h max hold (scalper, not swing).
+
+Return ONLY JSON (no markdown):
+{{"decision":"BUY"|"SELL"|"WAIT","confidence":0-100,"pattern":"double_bottom"|"double_top"|"h_and_s"|"ih_and_s"|"trendline"|"rbs"|"sbr"|"triangle"|"wedge"|"flag"|"none","trigger_quality":"clean"|"weak"|"none","reason":"short"}}
 """
 
-def simulate_bitget_scalper(trade_signals, m5_list, cap):
+def simulate_bitget(trade_signals, m5_list, cap):
     equity = cap
     peak = equity
     max_dd = 0.0
     taken = []
     for sig in trade_signals:
-        if equity <= 0.50: break
+        if equity < MIN_EQUITY:
+            taken.append({"outcome": "SKIP_LOW_EQUITY"})
+            continue
         entry = sig["entry"]; decision = sig["decision"]
         sl = sig["sl"]; tp = sig["tp"]
 
@@ -309,7 +343,7 @@ def simulate_bitget_scalper(trade_signals, m5_list, cap):
                 if ml <= tp: outcome="TP"; exit_price=tp; break
 
         if outcome is None:
-            outcome = "TIME_STOP"; exit_price = sig["exit_after_2h"]
+            outcome = "TIME_STOP"; exit_price = sig["exit_after_h"]
         pnl = (exit_price - entry) * OZ - SPREAD_PER_OZ * OZ if decision == "BUY" else (entry - exit_price) * OZ - SPREAD_PER_OZ * OZ
         equity += pnl
         taken.append({"outcome": outcome, "pnl": pnl, "equity_after": equity})
@@ -326,11 +360,12 @@ def main():
     if not WORKING_PROVIDER:
         print("ERROR: no working AI model"); return
 
-    print(f"Bitget XAUUSD.s SCALPER | Cap ${STARTING_CAPITAL} | 0.01 lot = {OZ} oz | 2000x | Spread ${SPREAD_PER_OZ}/oz")
-    h1 = fetch_tradfi(SYMBOL, "1h", 4000)
-    m5 = fetch_tradfi(SYMBOL, "5m", 48000)
-    m15 = fetch_tradfi(SYMBOL, "15m", 16000)
-    print(f"Loaded {len(h1)} 1H | {len(m5)} 5m | {len(m15)} 15m")
+    print(f"King GBM Scalper (Fixed 15/30 pips) | $10 cap | Bitget 2000x | Spread ${SPREAD_PER_OZ}/oz")
+    h4 = fetch_tradfi(SYMBOL, "4h", 1500)
+    h1 = fetch_tradfi(SYMBOL, "1h", 6000)
+    m15 = fetch_tradfi(SYMBOL, "15m", 24000)
+    m5 = fetch_tradfi(SYMBOL, "5m", 72000)
+    print(f"Loaded 4H {len(h4)} | 1H {len(h1)} | 15m {len(m15)} | 5m {len(m5)}")
     m5_list = [(c["t"], c["o"], c["h"], c["l"], c["c"]) for c in m5]
 
     now_ts = h1[-1]["t"]
@@ -364,8 +399,7 @@ def main():
                         found = {"ts": c5["t"], "entry": c5["c"], "zone": sup,
                                  "touched": ("support", sup), "trend": trend,
                                  "supports": supports, "resistances": resistances,
-                                 "dist_pips": abs(c5["c"] - sup) / PIP_VALUE,
-                                 "m15_window": [c for c in m15 if c["t"] <= c5["t"]][-120:]}
+                                 "dist_pips": abs(c5["c"] - sup) / PIP_VALUE}
                         break
                 if found: break
         else:
@@ -375,38 +409,48 @@ def main():
                         found = {"ts": c5["t"], "entry": c5["c"], "zone": res,
                                  "touched": ("resistance", res), "trend": trend,
                                  "supports": supports, "resistances": resistances,
-                                 "dist_pips": abs(c5["c"] - res) / PIP_VALUE,
-                                 "m15_window": [c for c in m15 if c["t"] <= c5["t"]][-120:]}
+                                 "dist_pips": abs(c5["c"] - res) / PIP_VALUE}
                         break
                 if found: break
 
-        if not found: continue
-        if is_news_window(found["ts"]): continue
+        if not found or is_news_window(found["ts"]): continue
+
+        # compute ATR and build multi-TF context
+        m15_prior = [c for c in m15 if c["t"] <= found["ts"]]
+        atr = compute_atr(m15_prior[-20:])
+        if atr is None or atr <= 0: continue
+        found["atr"] = atr
+        found["m15_window"] = m15_prior[-120:]
+        found["m1h_window"] = h1[i-60:i]
+        found["m4h_window"] = [c for c in h4 if c["t"] <= found["ts"]][-60:]
 
         candidates.append(found)
         last_cand_ts = found["ts"]
-        print(f"Candidate {len(candidates)}: {datetime.fromtimestamp(found['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {found['touched'][0]}@{found['zone']:.2f} entry={found['entry']:.2f} dist={found['dist_pips']:.1f}p trend={found['trend']}")
+        print(f"Candidate {len(candidates)}: {datetime.fromtimestamp(found['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {found['trend']} {found['touched'][0]}@{found['zone']:.2f} entry={found['entry']:.2f} dist={found['dist_pips']:.1f}p ATR={atr:.2f}")
 
-    print(f"\nFound {len(candidates)} candidates (5m touch within 3 pips of 1H zone). Running AI...\n")
+    print(f"\nFound {len(candidates)} candidates. Running Vision AI with 3-timeframe charts...\n")
 
     trade_signals = []
     ai_errors = 0
 
     for idx, cand in enumerate(candidates):
         print(f"[{idx+1}/{len(candidates)}] {datetime.fromtimestamp(cand['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {cand['trend']} {cand['touched'][0]}@{cand['zone']:.2f} entry={cand['entry']:.2f} dist={cand['dist_pips']:.1f}p")
-        img_bytes = render_15m_chart(cand["m15_window"], cand["supports"], cand["resistances"],
-                                     cand["entry"], cand["zone"], cand["trend"], cand["ts"])
+        img_bytes = render_multiframe(cand["m4h_window"], cand["m1h_window"], cand["m15_window"],
+                                      cand["supports"], cand["resistances"], cand["entry"],
+                                      "context", cand["ts"])
         text = ask_vision(build_prompt(cand), img_bytes)
         parsed = parse_ai_json(text)
         if not parsed:
-            print("  invalid JSON"); ai_errors += 1; time.sleep(SLEEP_BETWEEN_CALLS); continue
+            print(f"  invalid JSON: {(text or '')[:80]}"); ai_errors += 1; time.sleep(SLEEP_BETWEEN_CALLS); continue
+
         decision = (parsed.get("decision") or "WAIT").upper()
         conf = parsed.get("confidence", 0)
         pattern = parsed.get("pattern", "none")
+        trigger = parsed.get("trigger_quality", "none")
         reason = parsed.get("reason", "")
-        print(f"  AI: {decision} conf={conf} pattern={pattern} | {reason[:100]}")
+        print(f"  AI: {decision} conf={conf} pattern={pattern} trigger={trigger} | {reason[:80]}")
 
-        valid = decision in ("BUY","SELL") and conf >= MIN_CONFIDENCE
+        valid = (decision in ("BUY","SELL") and conf >= MIN_CONFIDENCE and trigger == "clean")
         if valid:
             if decision == "BUY" and cand["trend"] != "up": valid = False
             if decision == "SELL" and cand["trend"] != "down": valid = False
@@ -422,36 +466,38 @@ def main():
             tp = entry - TP_PIPS * PIP_VALUE
 
         end_ts = cand["ts"] + MAX_HOLD_MINUTES * 60
-        exit_after_2h = entry
+        exit_after_h = entry
         for mts, mo, mh, ml, mc in m5_list:
             if mts >= end_ts:
-                exit_after_2h = mc; break
+                exit_after_h = mc; break
 
         trade_signals.append({"idx": idx+1, "ts": cand["ts"], "decision": decision,
                               "entry": entry, "sl": sl, "tp": tp, "pattern": pattern,
-                              "conf": conf, "reason": reason, "exit_after_2h": exit_after_2h})
+                              "conf": conf, "reason": reason, "exit_after_h": exit_after_h,
+                              "trigger": trigger})
 
         chart_path = os.path.join(ARTIFACT_DIR, f"trade_{idx+1:02d}_{decision}.png")
         render_trade_chart(cand["m15_window"], cand["supports"], cand["resistances"],
                            {"decision": decision, "entry": entry, "sl": sl, "tp": tp}, chart_path)
-        tg_photo(f"📊 *{SYMBOL} {decision}* {pattern} conf={conf}\nEntry {entry:.2f} | SL {sl:.2f} | TP {tp:.2f}\nDist {cand['dist_pips']:.1f}p", chart_path)
+        tg_photo(f"📊 *{SYMBOL} {decision}* {pattern} conf={conf}\nEntry {entry:.2f} | SL {sl:.2f} (15p) | TP {tp:.2f} (30p)", chart_path)
         time.sleep(SLEEP_BETWEEN_CALLS)
 
     print(f"\n=== AI DONE: {len(trade_signals)} valid signals, {ai_errors} errors ===")
-    print("=== BITGET 2000x SCALPER SCALING ===")
+
+    print("=== BITGET 2000x SCALPER (Fixed 15/30 pips) SCALING ===")
     print(f"{'Cap':>7} {'Taken':>6} {'TP':>3} {'SL':>3} {'SO':>3} {'TO':>3} {'SkipM':>6} {'Final':>9} {'Return%':>9} {'MaxDD%':>7}")
     for cap in [10, 20, 50, 100, 500, 1000]:
-        res = simulate_bitget_scalper(trade_signals, m5_list, cap)
+        res = simulate_bitget(trade_signals, m5_list, cap)
         tp = sum(1 for t in res["trades"] if t.get("outcome")=="TP")
         sl = sum(1 for t in res["trades"] if t.get("outcome")=="SL")
         so = sum(1 for t in res["trades"] if t.get("outcome")=="STOP_OUT")
         to = sum(1 for t in res["trades"] if t.get("outcome")=="TIME_STOP")
-        sk = sum(1 for t in res["trades"] if t.get("outcome")=="SKIP_MARGIN")
+        sk = sum(1 for t in res["trades"] if t.get("outcome") in ("SKIP_MARGIN","SKIP_LOW_EQUITY"))
         taken = tp+sl+so+to
         print(f"${cap:>6} {taken:>6} {tp:>3} {sl:>3} {so:>3} {to:>3} {sk:>6} ${res['final']:>8.2f} {res['return_pct']:>+8.1f}% {res['max_dd']:>6.1f}%")
 
-    res10 = simulate_bitget_scalper(trade_signals, m5_list, 10.0)
-    print(f"\n=== $10 BITGET SCALPER RESULT: ${res10['final']:.2f} ({res10['return_pct']:+.1f}%) ===")
+    res10 = simulate_bitget(trade_signals, m5_list, 10.0)
+    print(f"\n=== $10 BITGET RESULT: ${res10['final']:.2f} ({res10['return_pct']:+.1f}%) ===")
     for t in res10["trades"]:
         print(f"  {t.get('outcome')} pnl=${t.get('pnl',0):+.2f} eq=${t.get('equity_after',0):.2f}")
 

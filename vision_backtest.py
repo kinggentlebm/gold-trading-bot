@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 from datetime import datetime, timezone
 
 SYMBOL = os.environ.get("SYMBOL", "XAUUSD")
-REST = "https://api.gateio.ws/api/v4"   # Gold price feed for candles
+REST = "https://api.gateio.ws/api/v4"
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL_SECRET = os.environ.get("GROQ_MODEL", "")
@@ -17,16 +17,13 @@ TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
 STARTING_CAPITAL = float(os.environ.get("STARTING_CAPITAL", "10.0"))
 
-# ===== BITGET XAUUSD.s SPECS =====
 CONTRACT_SIZE = 100.0
 LOT_SIZE = 0.01
-OZ = LOT_SIZE * CONTRACT_SIZE   # 1 oz minimum
-SPREAD_PER_OZ = 0.27            # 27 points
-LEVERAGE = 2000.0               # max 2000x
+OZ = LOT_SIZE * CONTRACT_SIZE
+SPREAD_PER_OZ = 0.27
+LEVERAGE = 2000.0
 STOP_OUT_LEVEL = 0.50
-FEE = 0.0
 
-# ===== KING SCALPER RULES =====
 SMA_LEN_1H = 20
 SNR_LOOKBACK = 100
 SNR_SWING_WIN = 3
@@ -34,14 +31,12 @@ SNR_CLUSTER_TOL = 0.005
 SNR_MIN_TOUCHES = 2
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
-
-MAX_ZONE_DIST_PIPS = 3          # must enter within 3 pips of zone
-SL_PIPS = 20                    # $2.00
-TP_PIPS = 40                    # $4.00
+MAX_ZONE_DIST_PIPS = 3
+SL_PIPS = 20
+TP_PIPS = 40
 PIP_VALUE = 0.10
-MAX_HOLD_MINUTES = 120          # 2-hour time stop
+MAX_HOLD_MINUTES = 120
 MIN_CONFIDENCE = 65
-
 MAX_CANDIDATES = 15
 SAMPLE_DAYS = 30
 ENTRY_COOLDOWN_HOURS = 4
@@ -131,31 +126,31 @@ def detect_zones(candles, side):
             clusters.append([s])
     return [sum(c)/len(c) for c in clusters if len(c) >= SNR_MIN_TOUCHES]
 
-def render_chart(h1_window, supports, resistances, current_close):
-    df = pd.DataFrame(h1_window[-80:]).copy()
+def render_15m_chart(m15_window, supports, resistances, current_price, zone, trend, ts):
+    df = pd.DataFrame(m15_window[-120:]).copy()
     df["t"] = pd.to_datetime(df["t"], unit="s", utc=True)
     df = df.set_index("t").rename(columns={"o":"Open","h":"High","l":"Low","c":"Close"})
     buf = io.BytesIO()
     fig, axes = mpf.plot(df[["Open","High","Low","Close"]], type="candle", style="yahoo",
                          returnfig=True, figsize=(10, 5),
-                         title=f"{SYMBOL} 1H at {datetime.fromtimestamp(h1_window[-1]['t'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
+                         title=f"{SYMBOL} 15m | 1H trend={trend} | Touch @ {zone:.2f} | {datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
     ax = axes[0]
     for s in supports[-3:]:
         ax.axhline(s, color="green", linestyle=":", linewidth=1.2, alpha=0.8)
     for r in resistances[-3:]:
         ax.axhline(r, color="red", linestyle=":", linewidth=1.2, alpha=0.8)
-    ax.axhline(current_close, color="blue", linestyle="-", linewidth=0.8, alpha=0.6)
+    ax.axhline(current_price, color="blue", linestyle="-", linewidth=1.2)
     fig.savefig(buf, format="png", dpi=80, bbox_inches="tight")
     plt.close(fig)
     return buf.getvalue()
 
-def render_trade_chart(h1_window, supports, resistances, trade, out_path):
-    df = pd.DataFrame(h1_window[-80:]).copy()
+def render_trade_chart(m15_window, supports, resistances, trade, out_path):
+    df = pd.DataFrame(m15_window[-120:]).copy()
     df["t"] = pd.to_datetime(df["t"], unit="s", utc=True)
     df = df.set_index("t").rename(columns={"o":"Open","h":"High","l":"Low","c":"Close"})
     fig, axes = mpf.plot(df[["Open","High","Low","Close"]], type="candle", style="yahoo",
                          returnfig=True, figsize=(10, 5),
-                         title=f"{SYMBOL} {trade['decision']} | Entry {trade['entry']:.2f}")
+                         title=f"{SYMBOL} {trade['decision']} | Entry {trade['entry']:.2f} | RR 1:2")
     ax = axes[0]
     ax.axhline(trade["entry"], color="blue", linestyle="-", linewidth=1.5, label=f"Entry {trade['entry']:.2f}")
     ax.axhline(trade["sl"], color="red", linestyle="--", linewidth=1.5, label=f"SL {trade['sl']:.2f}")
@@ -171,12 +166,12 @@ WORKING_MODEL = None
 def probe_providers():
     global WORKING_PROVIDER, WORKING_MODEL
     if GROQ_API_KEY:
-        groq_models = []
-        if GROQ_MODEL_SECRET: groq_models.append(GROQ_MODEL_SECRET)
-        groq_models += ["qwen/qwen3.8-27b","qwen/qwen3.6-27b",
-                        "meta-llama/llama-4-scout-17b-16e-instruct",
-                        "meta-llama/llama-4-maverick-17b-128e-instruct"]
-        for m in groq_models:
+        models = []
+        if GROQ_MODEL_SECRET: models.append(GROQ_MODEL_SECRET)
+        models += ["qwen/qwen3.8-27b","qwen/qwen3.6-27b",
+                   "meta-llama/llama-4-scout-17b-16e-instruct",
+                   "meta-llama/llama-4-maverick-17b-128e-instruct"]
+        for m in models:
             try:
                 r = requests.post("https://api.groq.com/openai/v1/chat/completions",
                                   headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
@@ -184,8 +179,7 @@ def probe_providers():
                                   timeout=REQUEST_TIMEOUT)
                 if r.status_code == 200:
                     print(f"✅ Groq OK: {m}")
-                    WORKING_PROVIDER = "groq"; WORKING_MODEL = m
-                    return
+                    WORKING_PROVIDER = "groq"; WORKING_MODEL = m; return
             except: pass
     if GEMINI_API_KEY:
         for m in ["gemini-3.5-flash-lite","gemini-3.8-flash","gemini-3.5-flash"]:
@@ -194,8 +188,7 @@ def probe_providers():
                 r = requests.post(url, json={"contents":[{"parts":[{"text":"Reply OK"}]}]}, timeout=REQUEST_TIMEOUT)
                 if r.status_code == 200:
                     print(f"✅ Gemini OK: {m}")
-                    WORKING_PROVIDER = "gemini"; WORKING_MODEL = m
-                    return
+                    WORKING_PROVIDER = "gemini"; WORKING_MODEL = m; return
             except: pass
 
 def call_groq_raw(prompt, img_bytes):
@@ -231,7 +224,6 @@ def call_gemini_raw(prompt, img_bytes):
     return None
 
 def ask_vision(prompt, img_bytes):
-    # FIXED: global declared at top of function
     global WORKING_MODEL, WORKING_PROVIDER
     if WORKING_PROVIDER == "groq":
         t = call_groq_raw(prompt, img_bytes)
@@ -240,9 +232,7 @@ def ask_vision(prompt, img_bytes):
             for m in ["gemini-3.5-flash-lite","gemini-3.8-flash"]:
                 WORKING_MODEL = m
                 t = call_gemini_raw(prompt, img_bytes)
-                if t:
-                    WORKING_PROVIDER = "gemini"
-                    return t
+                if t: WORKING_PROVIDER = "gemini"; return t
     elif WORKING_PROVIDER == "gemini":
         t = call_gemini_raw(prompt, img_bytes)
         if t: return t
@@ -251,9 +241,7 @@ def ask_vision(prompt, img_bytes):
                 if not m: continue
                 WORKING_MODEL = m
                 t = call_groq_raw(prompt, img_bytes)
-                if t:
-                    WORKING_PROVIDER = "groq"
-                    return t
+                if t: WORKING_PROVIDER = "groq"; return t
     return None
 
 def parse_ai_json(text):
@@ -267,19 +255,19 @@ def parse_ai_json(text):
     except: return None
 
 def build_prompt(cand):
-    return f"""You are an expert King GBM scalper trader analyzing a XAUUSD 1H chart.
+    return f"""You are an expert King GBM scalper trader analyzing a XAUUSD 15m chart with 1H SNR zones.
 Context:
-- 1H close: {cand['close']:.2f}
-- Mechanics trend: {cand['trend']}
-- Price touched 1H {cand['touched'][0]} at {cand['touched'][1]:.2f}
-- Green dotted = support zones | Red dotted = resistance zones | Blue solid = current close
+- Current price just touched 1H {cand['touched'][0]} at {cand['zone']:.2f}
+- Current 15m close: {cand['entry']:.2f} (distance to zone: {cand['dist_pips']:.1f} pips)
+- 1H trend: {cand['trend']}
+- Green dotted = 1H support zones | Red dotted = 1H resistance zones | Blue solid = current price
 
 Rules:
 1. LOOK LEFT: RBS/SBR?
 2. STRONG vs WEAK SNR: 2+ rejections = strong.
 3. TREND: HH/HL up, LH/LL down.
 4. PATTERNS: Double Top/Bottom, H&S, Inverse H&S, Triangle, Wedge, Flag, Pennant, Trendline.
-5. SCALPER ENTRY: BUY strong Support in uptrend, SELL strong Resistance in downtrend, only if price is AT the zone (within a few pips).
+5. SCALPER ENTRY: BUY strong Support in uptrend, SELL strong Resistance in downtrend, only if price is AT the zone.
 6. Target 15-30 pips, stop tight below/above zone. If unclear return WAIT.
 
 Return ONLY JSON:
@@ -335,50 +323,79 @@ def main():
     if not GROQ_API_KEY and not GEMINI_API_KEY:
         print("ERROR: missing AI keys"); return
     probe_providers()
-    if not WORKING_PROVIDER: print("ERROR: no working model"); return
+    if not WORKING_PROVIDER:
+        print("ERROR: no working AI model"); return
 
-    print(f"Bitget XAUUSD.s SCALPER BACKTEST | Cap ${STARTING_CAPITAL} | Lot {LOT_SIZE} ({OZ} oz) | Lev {LEVERAGE}x | Spread ${SPREAD_PER_OZ}/oz")
+    print(f"Bitget XAUUSD.s SCALPER | Cap ${STARTING_CAPITAL} | 0.01 lot = {OZ} oz | 2000x | Spread ${SPREAD_PER_OZ}/oz")
     h1 = fetch_tradfi(SYMBOL, "1h", 4000)
     m5 = fetch_tradfi(SYMBOL, "5m", 48000)
-    print(f"Loaded {len(h1)} 1H | {len(m5)} 5m")
+    m15 = fetch_tradfi(SYMBOL, "15m", 16000)
+    print(f"Loaded {len(h1)} 1H | {len(m5)} 5m | {len(m15)} 15m")
     m5_list = [(c["t"], c["o"], c["h"], c["l"], c["c"]) for c in m5]
 
     now_ts = h1[-1]["t"]
     start_ts = now_ts - SAMPLE_DAYS * 86400
-    start_i = next((i for i, c in enumerate(h1) if c["t"] >= start_ts), 0)
-    start_i = max(start_i, SNR_LOOKBACK + SMA_LEN_1H)
 
     candidates = []
     last_cand_ts = 0
-    for i in range(start_i, len(h1)):
-        if len(candidates) >= MAX_CANDIDATES: break
-        if h1[i]["t"] - last_cand_ts < ENTRY_COOLDOWN_HOURS * 3600: continue
-        sma20 = sum(c["c"] for c in h1[i - SMA_LEN_1H + 1:i + 1]) / SMA_LEN_1H
-        up = h1[i]["c"] > sma20; down = h1[i]["c"] < sma20
-        h1_window = h1[i - SNR_LOOKBACK:i]
-        supports = detect_zones(h1_window, "low"); resistances = detect_zones(h1_window, "high")
-        touched = None
-        if up:
-            for sup in supports:
-                if h1[i]["l"] <= sup * (1 + TOUCH_TOL_UP) and h1[i]["l"] >= sup * (1 - TOUCH_TOL_DOWN) and h1[i]["c"] >= sup:
-                    touched = ("support", sup); break
-        if not touched and down:
-            for res in resistances:
-                if h1[i]["h"] >= res * (1 - TOUCH_TOL_DOWN) and h1[i]["h"] <= res * (1 + TOUCH_TOL_UP) and h1[i]["c"] <= res:
-                    touched = ("resistance", res); break
-        if not touched or is_news_window(h1[i]["t"]): continue
-        candidates.append({"i": i, "ts": h1[i]["t"], "close": h1[i]["c"],
-                           "trend": "up" if up else "down", "touched": touched,
-                           "h1_window": h1[i - 80:i], "supports": supports, "resistances": resistances})
-        last_cand_ts = h1[i]["t"]
 
-    print(f"\nFound {len(candidates)} candidates...\n")
+    for i in range(SNR_LOOKBACK + SMA_LEN_1H, len(h1)):
+        hour_ts = h1[i]["t"]
+        if hour_ts < start_ts: continue
+        if len(candidates) >= MAX_CANDIDATES: break
+        if hour_ts - last_cand_ts < ENTRY_COOLDOWN_HOURS * 3600: continue
+
+        h1_closed = h1[i - SNR_LOOKBACK:i]
+        if len(h1_closed) < SMA_LEN_1H: continue
+        sma20 = sum(c["c"] for c in h1[i - SMA_LEN_1H:i]) / SMA_LEN_1H
+        prev_close = h1[i-1]["c"]
+        trend = "up" if prev_close > sma20 else "down"
+        supports = detect_zones(h1_closed, "low")
+        resistances = detect_zones(h1_closed, "high")
+
+        hour_m5 = [c for c in m5 if c["t"] >= hour_ts and c["t"] < hour_ts + 3600]
+        if not hour_m5: continue
+
+        found = None
+        if trend == "up":
+            for c5 in hour_m5:
+                for sup in supports:
+                    if abs(c5["c"] - sup) / PIP_VALUE <= MAX_ZONE_DIST_PIPS and c5["l"] <= sup * (1 + TOUCH_TOL_UP):
+                        found = {"ts": c5["t"], "entry": c5["c"], "zone": sup,
+                                 "touched": ("support", sup), "trend": trend,
+                                 "supports": supports, "resistances": resistances,
+                                 "dist_pips": abs(c5["c"] - sup) / PIP_VALUE,
+                                 "m15_window": [c for c in m15 if c["t"] <= c5["t"]][-120:]}
+                        break
+                if found: break
+        else:
+            for c5 in hour_m5:
+                for res in resistances:
+                    if abs(c5["c"] - res) / PIP_VALUE <= MAX_ZONE_DIST_PIPS and c5["h"] >= res * (1 - TOUCH_TOL_DOWN):
+                        found = {"ts": c5["t"], "entry": c5["c"], "zone": res,
+                                 "touched": ("resistance", res), "trend": trend,
+                                 "supports": supports, "resistances": resistances,
+                                 "dist_pips": abs(c5["c"] - res) / PIP_VALUE,
+                                 "m15_window": [c for c in m15 if c["t"] <= c5["t"]][-120:]}
+                        break
+                if found: break
+
+        if not found: continue
+        if is_news_window(found["ts"]): continue
+
+        candidates.append(found)
+        last_cand_ts = found["ts"]
+        print(f"Candidate {len(candidates)}: {datetime.fromtimestamp(found['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {found['touched'][0]}@{found['zone']:.2f} entry={found['entry']:.2f} dist={found['dist_pips']:.1f}p trend={found['trend']}")
+
+    print(f"\nFound {len(candidates)} candidates (5m touch within 3 pips of 1H zone). Running AI...\n")
+
     trade_signals = []
     ai_errors = 0
 
     for idx, cand in enumerate(candidates):
-        print(f"[{idx+1}/{len(candidates)}] {datetime.fromtimestamp(cand['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {cand['trend']} {cand['touched'][0]}@{cand['touched'][1]:.2f}")
-        img_bytes = render_chart(cand["h1_window"], cand["supports"], cand["resistances"], cand["close"])
+        print(f"[{idx+1}/{len(candidates)}] {datetime.fromtimestamp(cand['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {cand['trend']} {cand['touched'][0]}@{cand['zone']:.2f} entry={cand['entry']:.2f} dist={cand['dist_pips']:.1f}p")
+        img_bytes = render_15m_chart(cand["m15_window"], cand["supports"], cand["resistances"],
+                                     cand["entry"], cand["zone"], cand["trend"], cand["ts"])
         text = ask_vision(build_prompt(cand), img_bytes)
         parsed = parse_ai_json(text)
         if not parsed:
@@ -387,23 +404,16 @@ def main():
         conf = parsed.get("confidence", 0)
         pattern = parsed.get("pattern", "none")
         reason = parsed.get("reason", "")
-        print(f"  AI: {decision} conf={conf} pattern={pattern}")
+        print(f"  AI: {decision} conf={conf} pattern={pattern} | {reason[:100]}")
 
-        zone = cand["touched"][1]
-        entry_candidate = cand["close"]
-        dist_pips = abs(entry_candidate - zone) / PIP_VALUE
-
-        valid = decision in ("BUY","SELL") and conf >= MIN_CONFIDENCE and dist_pips <= MAX_ZONE_DIST_PIPS
+        valid = decision in ("BUY","SELL") and conf >= MIN_CONFIDENCE
         if valid:
             if decision == "BUY" and cand["trend"] != "up": valid = False
             if decision == "SELL" and cand["trend"] != "down": valid = False
-
         if not valid:
-            if dist_pips > MAX_ZONE_DIST_PIPS:
-                print(f"  skipped: entry {dist_pips:.1f} pips from zone (max {MAX_ZONE_DIST_PIPS})")
             time.sleep(SLEEP_BETWEEN_CALLS); continue
 
-        entry = entry_candidate
+        entry = cand["entry"]
         if decision == "BUY":
             sl = entry - SL_PIPS * PIP_VALUE
             tp = entry + TP_PIPS * PIP_VALUE
@@ -422,13 +432,13 @@ def main():
                               "conf": conf, "reason": reason, "exit_after_2h": exit_after_2h})
 
         chart_path = os.path.join(ARTIFACT_DIR, f"trade_{idx+1:02d}_{decision}.png")
-        render_trade_chart(cand["h1_window"], cand["supports"], cand["resistances"],
+        render_trade_chart(cand["m15_window"], cand["supports"], cand["resistances"],
                            {"decision": decision, "entry": entry, "sl": sl, "tp": tp}, chart_path)
-        tg_photo(f"📊 *{SYMBOL} {decision}* {pattern} conf={conf}\nEntry {entry:.2f} | SL {sl:.2f} | TP {tp:.2f}\nDist {dist_pips:.1f}p", chart_path)
+        tg_photo(f"📊 *{SYMBOL} {decision}* {pattern} conf={conf}\nEntry {entry:.2f} | SL {sl:.2f} | TP {tp:.2f}\nDist {cand['dist_pips']:.1f}p", chart_path)
         time.sleep(SLEEP_BETWEEN_CALLS)
 
-    print(f"\n=== AI DONE: {len(trade_signals)} valid signals, {ai_errors} AI errors ===")
-    print("=== BITGET SCALPER SCALING TABLE ===")
+    print(f"\n=== AI DONE: {len(trade_signals)} valid signals, {ai_errors} errors ===")
+    print("=== BITGET 2000x SCALPER SCALING ===")
     print(f"{'Cap':>7} {'Taken':>6} {'TP':>3} {'SL':>3} {'SO':>3} {'TO':>3} {'SkipM':>6} {'Final':>9} {'Return%':>9} {'MaxDD%':>7}")
     for cap in [10, 20, 50, 100, 500, 1000]:
         res = simulate_bitget_scalper(trade_signals, m5_list, cap)
@@ -441,7 +451,7 @@ def main():
         print(f"${cap:>6} {taken:>6} {tp:>3} {sl:>3} {so:>3} {to:>3} {sk:>6} ${res['final']:>8.2f} {res['return_pct']:>+8.1f}% {res['max_dd']:>6.1f}%")
 
     res10 = simulate_bitget_scalper(trade_signals, m5_list, 10.0)
-    print(f"\n=== $10 BITGET RESULT: ${res10['final']:.2f} ({res10['return_pct']:+.1f}%) ===")
+    print(f"\n=== $10 BITGET SCALPER RESULT: ${res10['final']:.2f} ({res10['return_pct']:+.1f}%) ===")
     for t in res10["trades"]:
         print(f"  {t.get('outcome')} pnl=${t.get('pnl',0):+.2f} eq=${t.get('equity_after',0):.2f}")
 

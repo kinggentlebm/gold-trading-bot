@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 from datetime import datetime, timezone
 
 SYMBOL = os.environ.get("SYMBOL", "XAUUSD")
-REST = "https://api.gateio.ws/api/v4"   # same Gold price feed for candles
+REST = "https://api.gateio.ws/api/v4"   # Gold price feed for candles
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL_SECRET = os.environ.get("GROQ_MODEL", "")
@@ -231,15 +231,18 @@ def call_gemini_raw(prompt, img_bytes):
     return None
 
 def ask_vision(prompt, img_bytes):
+    # FIXED: global declared at top of function
+    global WORKING_MODEL, WORKING_PROVIDER
     if WORKING_PROVIDER == "groq":
         t = call_groq_raw(prompt, img_bytes)
         if t: return t
         if GEMINI_API_KEY:
             for m in ["gemini-3.5-flash-lite","gemini-3.8-flash"]:
-                global WORKING_MODEL, WORKING_PROVIDER
                 WORKING_MODEL = m
                 t = call_gemini_raw(prompt, img_bytes)
-                if t: WORKING_PROVIDER="gemini"; return t
+                if t:
+                    WORKING_PROVIDER = "gemini"
+                    return t
     elif WORKING_PROVIDER == "gemini":
         t = call_gemini_raw(prompt, img_bytes)
         if t: return t
@@ -248,7 +251,9 @@ def ask_vision(prompt, img_bytes):
                 if not m: continue
                 WORKING_MODEL = m
                 t = call_groq_raw(prompt, img_bytes)
-                if t: WORKING_PROVIDER="groq"; return t
+                if t:
+                    WORKING_PROVIDER = "groq"
+                    return t
     return None
 
 def parse_ai_json(text):
@@ -299,7 +304,7 @@ def simulate_bitget_scalper(trade_signals, m5_list, cap):
         max_loss_before_so = equity - margin * STOP_OUT_LEVEL
         so_price = entry - max_loss_before_so / OZ if decision == "BUY" else entry + max_loss_before_so / OZ
 
-        start_ts = sig["ts"] + 300  # start checking from next 5m candle
+        start_ts = sig["ts"] + 300
         end_ts = sig["ts"] + MAX_HOLD_MINUTES * 60
 
         outcome = None; exit_price = entry
@@ -406,7 +411,6 @@ def main():
             sl = entry + SL_PIPS * PIP_VALUE
             tp = entry - TP_PIPS * PIP_VALUE
 
-        # find price 2h after entry for time-stop value
         end_ts = cand["ts"] + MAX_HOLD_MINUTES * 60
         exit_after_2h = entry
         for mts, mo, mh, ml, mc in m5_list:

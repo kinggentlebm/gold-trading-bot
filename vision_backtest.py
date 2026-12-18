@@ -24,7 +24,7 @@ OZ = LOT_SIZE * CONTRACT_SIZE
 SPREAD_PER_OZ = 0.27
 LEVERAGE = 2000.0
 STOP_OUT_LEVEL = 0.50
-MIN_EQUITY = 2.0          # skip all remaining trades below this
+MIN_EQUITY = 2.0
 
 # ===== KING SCALPER RULES =====
 SMA_LEN_1H = 20
@@ -35,13 +35,15 @@ SNR_MIN_TOUCHES = 2
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
 
-SL_PIPS = 15              # $1.50
-TP_PIPS = 30              # $3.00
+SL_PIPS = 15
+TP_PIPS = 30
 PIP_VALUE = 0.10
-MAX_HOLD_MINUTES = 120    # 2h time stop
-MIN_CONFIDENCE = 80       # stricter than before
+MAX_HOLD_MINUTES = 120
+MIN_CONFIDENCE = 70
+MAX_ZONE_DIST_PIPS = 12
 
-MAX_ZONE_DIST_PIPS = 10   # looser than 3-8 so we get more samples
+STRONG_PATTERNS = {"double_bottom","double_top","h_and_s","ih_and_s","trendline","rbs","sbr","triangle","wedge","flag"}
+
 MAX_CANDIDATES = 40
 SAMPLE_DAYS = 90
 ENTRY_COOLDOWN_HOURS = 4
@@ -141,20 +143,16 @@ def compute_atr(candles, n=14):
     return sum(trs[-n:]) / n
 
 def render_multiframe(m4h, m1h, m15, supports, resistances, entry, decision, ts):
-    """3-panel image: 4H | 1H | 15m with zones + HH/HL annotations."""
     fig, axes = plt.subplots(1, 3, figsize=(18, 6))
-    panels = [(m4h, f"4H Trend", True), (m1h, f"1H Zones", True), (m15, f"15m Entry", True)]
+    panels = [(m4h, "4H Context (pullback OK)", True), (m1h, "1H Zones (decides direction)", True), (m15, "15m Entry Trigger", True)]
     for ax, (data, title, show_zones) in zip(axes, panels):
         if not data or len(data) < 5: continue
         d = data[-60:]
-        idx = range(len(d))
         for i, c in enumerate(d):
             color = "green" if c["c"] >= c["o"] else "red"
             ax.plot([i, i], [c["l"], c["h"]], color=color, linewidth=0.6)
-            ax.plot([i-0.3, i+0.3], [c["o"], c["o"]], color=color, linewidth=0.6)
-            ax.plot([i-0.3, i+0.3], [c["c"], c["c"]], color=color, linewidth=0.6)
             ax.plot([i-0.3, i+0.3], [c["c"], c["c"]], color=color, linewidth=1.2)
-        if show_zones and title.startswith("1H"):
+        if title.startswith("1H"):
             for s in supports[-3:]:
                 ax.axhline(s, color="green", linestyle=":", linewidth=1, alpha=0.7)
             for r in resistances[-3:]:
@@ -164,7 +162,7 @@ def render_multiframe(m4h, m1h, m15, supports, resistances, entry, decision, ts)
         ax.set_title(title, fontsize=10)
         ax.set_xticks([])
         ax.grid(alpha=0.15)
-    fig.suptitle(f"{SYMBOL} @ {datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} | Zone touch @ {entry:.2f}", fontsize=11)
+    fig.suptitle(f"{SYMBOL} @ {datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} | 1H {decision} touch @ {entry:.2f}", fontsize=11)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=75, bbox_inches="tight")
     plt.close(fig)
@@ -280,27 +278,30 @@ def parse_ai_json(text):
     except: return None
 
 def build_prompt(cand):
-    return f"""You are King GBM, a scalper who reads multi-timeframe charts like a human.
+    return f"""You are King GBM, a scalper. You read charts like a human trader.
 
-You are looking at 3 panels: LEFT=4H trend context, MIDDLE=1H SNR zones (green support, red resistance), RIGHT=15m entry chart with current price (blue line) touching 1H {cand['touched'][0]} @ {cand['zone']:.2f}.
+You see 3 panels: LEFT = 4H (context only), MIDDLE = 1H SNR zones (green support, red resistance), RIGHT = 15m entry with current price (blue line) touching 1H {cand['touched'][0]} @ {cand['zone']:.2f}.
 
-Setup:
-- 1H trend (SMA20): {cand['trend']}
+Setup facts:
+- 1H trend (SMA20 on closed candles): {cand['trend']}
 - 15m close (entry candidate): {cand['entry']:.2f}
 - Distance from zone: {cand['dist_pips']:.1f} pips
 - 15m ATR(14): {cand['atr']:.2f}
 
-King GBM scalper checklist — you MUST verify ALL of these:
-1. 4H context: Is the 4H making HH/HL (uptrend) or LH/LL (downtrend)? Does the 1H trade direction align with 4H?
-2. 1H SNR: Does the zone have 2+ clear wicks rejecting (strong)? Or is it a first touch (weak)?
-3. RBS / SBR: Was this zone previously opposite-type (flip)? That makes it stronger.
-4. Trendline: Can you see a clean ascending/descending trendline being respected, or a breakout?
-5. Chart pattern at 15m: Do you see Double Bottom, Double Top, Head & Shoulders, Inverse H&S, Wedge, Flag, Pennant, Triangle?
-6. 15m trigger: Is the current 15m candle a clear rejection (long wick / engulfing) at the zone, or just passing through?
-7. Direction: BUY only if 1H uptrend + strong support + bullish 15m trigger. SELL only if 1H downtrend + strong resistance + bearish 15m trigger.
-8. Confidence: Be HONEST. If any of the above is unclear, return WAIT with low confidence. Return BUY/SELL only when setup is textbook clean (confidence 80+).
+IMPORTANT — how to use timeframes for a SCALPER (this is the key rule):
+- The 1H trend decides the trade direction. BUY only if 1H trend is up; SELL only if 1H trend is down.
+- The 4H is ONLY context. A 4H opposite trend means we are in a 4H pullback — that is ALLOWED and often the best 1H scalp. Do NOT reject just because 4H disagrees with 1H.
+- So the decision is: 1H trend + strong 1H zone + clean 15m rejection = trade. 4H is neutral.
 
-Target: 15 pip SL, 30 pip TP, 2h max hold (scalper, not swing).
+King GBM scalper checklist:
+1. 1H zone strength: 2+ clear wicks rejecting = strong. First touch = weak.
+2. RBS / SBR flip on 1H = extra strong zone.
+3. 15m trigger at zone: must be a rejection wick or engulfing candle at the zone, not just passing through.
+4. Pattern on 15m: Double Bottom/Top, Head & Shoulders, Inverse H&S, Wedge, Flag, Pennant, Triangle, or clear Trendline bounce.
+5. Direction: BUY if 1H up + strong support + bullish 15m trigger. SELL if 1H down + strong resistance + bearish 15m trigger.
+6. Confidence: return 70+ when the 1H zone and 15m trigger are clear. Return 80+ when pattern + trigger are textbook. Return WAIT only when 1H trend conflicts with the zone type, or the 15m trigger is missing/weak.
+
+Target: 15 pip SL, 30 pip TP, 2h max hold.
 
 Return ONLY JSON (no markdown):
 {{"decision":"BUY"|"SELL"|"WAIT","confidence":0-100,"pattern":"double_bottom"|"double_top"|"h_and_s"|"ih_and_s"|"trendline"|"rbs"|"sbr"|"triangle"|"wedge"|"flag"|"none","trigger_quality":"clean"|"weak"|"none","reason":"short"}}
@@ -313,15 +314,13 @@ def simulate_bitget(trade_signals, m5_list, cap):
     taken = []
     for sig in trade_signals:
         if equity < MIN_EQUITY:
-            taken.append({"outcome": "SKIP_LOW_EQUITY"})
-            continue
+            taken.append({"outcome": "SKIP_LOW_EQUITY"}); continue
         entry = sig["entry"]; decision = sig["decision"]
         sl = sig["sl"]; tp = sig["tp"]
 
         margin = (entry * OZ) / LEVERAGE
         if margin * 1.05 > equity:
-            taken.append({"outcome": "SKIP_MARGIN"})
-            continue
+            taken.append({"outcome": "SKIP_MARGIN"}); continue
 
         max_loss_before_so = equity - margin * STOP_OUT_LEVEL
         so_price = entry - max_loss_before_so / OZ if decision == "BUY" else entry + max_loss_before_so / OZ
@@ -360,7 +359,7 @@ def main():
     if not WORKING_PROVIDER:
         print("ERROR: no working AI model"); return
 
-    print(f"King GBM Scalper (Fixed 15/30 pips) | $10 cap | Bitget 2000x | Spread ${SPREAD_PER_OZ}/oz")
+    print(f"King GBM Scalper v2 (4H=context, 1H=direction) | $10 | Bitget 2000x | Spread ${SPREAD_PER_OZ}/oz")
     h4 = fetch_tradfi(SYMBOL, "4h", 1500)
     h1 = fetch_tradfi(SYMBOL, "1h", 6000)
     m15 = fetch_tradfi(SYMBOL, "15m", 24000)
@@ -415,7 +414,6 @@ def main():
 
         if not found or is_news_window(found["ts"]): continue
 
-        # compute ATR and build multi-TF context
         m15_prior = [c for c in m15 if c["t"] <= found["ts"]]
         atr = compute_atr(m15_prior[-20:])
         if atr is None or atr <= 0: continue
@@ -428,7 +426,7 @@ def main():
         last_cand_ts = found["ts"]
         print(f"Candidate {len(candidates)}: {datetime.fromtimestamp(found['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {found['trend']} {found['touched'][0]}@{found['zone']:.2f} entry={found['entry']:.2f} dist={found['dist_pips']:.1f}p ATR={atr:.2f}")
 
-    print(f"\nFound {len(candidates)} candidates. Running Vision AI with 3-timeframe charts...\n")
+    print(f"\nFound {len(candidates)} candidates. Running Vision AI...\n")
 
     trade_signals = []
     ai_errors = 0
@@ -450,10 +448,20 @@ def main():
         reason = parsed.get("reason", "")
         print(f"  AI: {decision} conf={conf} pattern={pattern} trigger={trigger} | {reason[:80]}")
 
-        valid = (decision in ("BUY","SELL") and conf >= MIN_CONFIDENCE and trigger == "clean")
+        # Relaxed validation: 1H trend direction + conf>=70 + (clean trigger OR weak trigger with strong pattern)
+        valid = decision in ("BUY","SELL") and conf >= MIN_CONFIDENCE
         if valid:
             if decision == "BUY" and cand["trend"] != "up": valid = False
             if decision == "SELL" and cand["trend"] != "down": valid = False
+        if valid:
+            if trigger == "clean":
+                pass
+            elif trigger == "weak" and pattern in STRONG_PATTERNS:
+                pass
+            else:
+                valid = False
+                print(f"  skipped: trigger={trigger} pattern={pattern}")
+
         if not valid:
             time.sleep(SLEEP_BETWEEN_CALLS); continue
 
@@ -484,8 +492,8 @@ def main():
 
     print(f"\n=== AI DONE: {len(trade_signals)} valid signals, {ai_errors} errors ===")
 
-    print("=== BITGET 2000x SCALPER (Fixed 15/30 pips) SCALING ===")
-    print(f"{'Cap':>7} {'Taken':>6} {'TP':>3} {'SL':>3} {'SO':>3} {'TO':>3} {'SkipM':>6} {'Final':>9} {'Return%':>9} {'MaxDD%':>7}")
+    print("=== BITGET 2000x SCALPER SCALING ===")
+    print(f"{'Cap':>7} {'Taken':>6} {'TP':>3} {'SL':>3} {'SO':>3} {'TO':>3} {'Skip':>6} {'Final':>9} {'Return%':>9} {'MaxDD%':>7}")
     for cap in [10, 20, 50, 100, 500, 1000]:
         res = simulate_bitget(trade_signals, m5_list, cap)
         tp = sum(1 for t in res["trades"] if t.get("outcome")=="TP")

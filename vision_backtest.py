@@ -20,13 +20,13 @@ STARTING_CAPITAL = float(os.environ.get("STARTING_CAPITAL", "10.0"))
 # ===== BITGET XAUUSD.s SPECS =====
 CONTRACT_SIZE = 100.0
 LOT_SIZE = 0.01
-OZ = LOT_SIZE * CONTRACT_SIZE   # 1 oz min
-SPREAD_PER_OZ = 0.27            # 27 points
+OZ = LOT_SIZE * CONTRACT_SIZE
+SPREAD_PER_OZ = 0.27
 LEVERAGE = 2000.0
 STOP_OUT_LEVEL = 0.50
-MIN_EQUITY = 2.0
+MIN_EQUITY = 1.0
 
-# ===== KING CLASS EXITS =====
+# ===== KING SCALPER 15-30 PIPS =====
 SMA_LEN_1H = 20
 SNR_LOOKBACK = 100
 SNR_SWING_WIN = 3
@@ -35,20 +35,17 @@ SNR_MIN_TOUCHES = 2
 TOUCH_TOL_UP = 0.003
 TOUCH_TOL_DOWN = 0.008
 
-PIP_VALUE = 0.10                # 1 pip = $0.10 price move
-SL_BUFFER_PCT = 0.0005          # 0.05% buffer beyond zone (~$2 at $4000 = 20p)
-MIN_SL_PIPS = 10                # floor $1.00
-MAX_SL_PIPS = 60                # cap $6.00
-BE_TRIGGER_PIPS = 10            # +10 pips -> move to breakeven
-MIN_RR = 1.2                    # structural TP must be >= 1.2R else fallback
-FALLBACK_TP_PIPS = 30
-MAX_TP_PIPS = 100
-MAX_HOLD_MINUTES = 120          # 2h scalper time stop
+PIP_VALUE = 0.10
+SL_BUFFER_PCT = 0.0003
+MIN_SL_PIPS = 10
+MAX_SL_PIPS = 15
+TP_PIPS = 30
+BE_TRIGGER_PIPS = 15      # 50% of TP
+MAX_HOLD_MINUTES = 120    # 2h scalper
 MIN_CONFIDENCE = 70
 MAX_ZONE_DIST_PIPS = 12
 
 STRONG_PATTERNS = {"double_bottom","double_top","h_and_s","ih_and_s","trendline","rbs","sbr","triangle","wedge","flag"}
-
 MAX_CANDIDATES = 40
 SAMPLE_DAYS = 90
 ENTRY_COOLDOWN_HOURS = 4
@@ -149,9 +146,9 @@ def compute_atr(candles, n=14):
 
 def render_multiframe(m4h, m1h, m15, supports, resistances, entry, ts):
     fig, axes = plt.subplots(1, 3, figsize=(18, 6))
-    panels = [(m4h, "4H Context (pullback OK)", False),
-              (m1h, "1H Zones (decides direction)", True),
-              (m15, "15m Entry Trigger", True)]
+    panels = [(m4h, "4H Context", False),
+              (m1h, "1H Zones", True),
+              (m15, "15m Entry", True)]
     for ax, (data, title, show_zones) in zip(axes, panels):
         if not data or len(data) < 5: continue
         d = data[-60:]
@@ -169,7 +166,7 @@ def render_multiframe(m4h, m1h, m15, supports, resistances, entry, ts):
         ax.set_title(title, fontsize=10)
         ax.set_xticks([])
         ax.grid(alpha=0.15)
-    fig.suptitle(f"{SYMBOL} @ {datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} | 1H touch @ {entry:.2f}", fontsize=11)
+    fig.suptitle(f"{SYMBOL} @ {datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} | Touch @ {entry:.2f}", fontsize=11)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=75, bbox_inches="tight")
     plt.close(fig)
@@ -285,7 +282,6 @@ def parse_ai_json(text):
     if s == -1 or e == -1: return None
     try: return json.loads(text[s:e+1])
     except:
-        # crude repair for truncated JSON
         try:
             frag = text[s:]
             dec = re.search(r'"decision"\s*:\s*"(BUY|SELL|WAIT)"', frag)
@@ -301,81 +297,63 @@ def parse_ai_json(text):
     return None
 
 def build_prompt(cand):
-    return f"""You are King GBM, a Gold scalper. You read 3-panel charts like a human.
-
-LEFT=4H context (pullbacks allowed), MIDDLE=1H SNR zones (green=supp), RIGHT=15m entry with blue line current price touching 1H {cand['touched'][0]} @ {cand['zone']:.2f}.
+    return f"""You are King GBM, a Gold SCALPER (15-30 pips, 2h max).
+You read 3 panels: LEFT=4H context, MIDDLE=1H SNR zones (green support, red resistance), RIGHT=15m entry with blue line current price touching 1H {cand['touched'][0]} @ {cand['zone']:.2f}.
 
 Facts:
-- 1H trend (SMA20): {cand['trend']}
+- 1H trend: {cand['trend']}
 - 15m close: {cand['entry']:.2f}
 - Distance to zone: {cand['dist_pips']:.1f} pips
-- 15m ATR(14): {cand['atr']:.2f}
+- 15m ATR: {cand['atr']:.2f}
 
 Rules:
-- Direction: BUY only if 1H trend UP and support zone. SELL only if 1H trend DOWN and resistance zone.
-- 4H is context only. Opposite 4H = pullback, allowed.
-- Zone strong if 2+ wicks rejecting. RBS/SBR flip adds strength.
-- 15m trigger must be a rejection wick or engulfing at zone, not passing through.
-- Chart patterns: double bottom/top, H&S, inverse H&S, wedge, flag, pennant, triangle, trendline bounce.
-- Confidence 70-79 weak/acceptable, 80+ clean textbook.
+- Direction: BUY if 1H UP + strong support; SELL if 1H DOWN + strong resistance.
+- 4H is context only (pullbacks allowed).
+- Trigger must be a 15m rejection wick or engulfing candle at the zone.
+- Patterns: double bottom/top, H&S, inverse H&S, wedge, flag, trendline bounce.
+- Confidence 70+ when zone + trigger are clear, 80+ for textbook.
 
 Return ONLY JSON:
 {{"decision":"BUY"|"SELL"|"WAIT","confidence":0-100,"pattern":"double_bottom"|"double_top"|"h_and_s"|"ih_and_s"|"trendline"|"rbs"|"sbr"|"triangle"|"wedge"|"flag"|"none","trigger_quality":"clean"|"weak"|"none","reason":"short"}}
 """
 
 def compute_exits(decision, entry, zone, supports, resistances):
-    """King class exits: structural SL below/above 1H zone; TP next 1H opposite zone."""
+    # SL structural below/above zone, clamped 10-15 pips
     if decision == "BUY":
         raw_sl = zone - abs(zone) * SL_BUFFER_PCT
-        sl_dist = entry - raw_sl
-        sl_dist = max(sl_dist, MIN_SL_PIPS * PIP_VALUE)
+        sl_dist = max(entry - raw_sl, MIN_SL_PIPS * PIP_VALUE)
         sl_dist = min(sl_dist, MAX_SL_PIPS * PIP_VALUE)
         sl = entry - sl_dist
-        risk = sl_dist
-        # nearest resistance above entry
+
+        # check next resistance room
         above = [r for r in resistances if r > entry + 5 * PIP_VALUE]
-        if above:
-            res = min(above)
-            tp_dist = res - entry
-            if tp_dist > MAX_TP_PIPS * PIP_VALUE:
-                tp_dist = MAX_TP_PIPS * PIP_VALUE
-            if tp_dist / risk >= MIN_RR:
-                tp = entry + tp_dist
-            else:
-                tp_dist = max(2 * risk, FALLBACK_TP_PIPS * PIP_VALUE)
-                tp_dist = min(tp_dist, MAX_TP_PIPS * PIP_VALUE)
-                tp = entry + tp_dist
-        else:
-            tp_dist = max(2 * risk, FALLBACK_TP_PIPS * PIP_VALUE)
-            tp_dist = min(tp_dist, MAX_TP_PIPS * PIP_VALUE)
-            tp = entry + tp_dist
-        be_price = entry + SPREAD_PER_OZ  # net zero after spread
-        return sl, tp, sl_dist / PIP_VALUE, tp_dist / PIP_VALUE, be_price
+        room_pips = ((min(above) - entry) / PIP_VALUE) if above else TP_PIPS
+        # if resistance is closer than 10 pips, skip trade (no room)
+        if room_pips < 10:
+            return None
+        # TP capped at 30 pips (or structural resistance if closer but >= 15)
+        tp_pips = TP_PIPS
+        if above and room_pips < TP_PIPS:
+            tp_pips = max(15, room_pips)
+        tp = entry + tp_pips * PIP_VALUE
+        be_price = entry + SPREAD_PER_OZ
+        return sl, tp, sl_dist / PIP_VALUE, tp_pips, be_price
     else:
         raw_sl = zone + abs(zone) * SL_BUFFER_PCT
-        sl_dist = raw_sl - entry
-        sl_dist = max(sl_dist, MIN_SL_PIPS * PIP_VALUE)
+        sl_dist = max(raw_sl - entry, MIN_SL_PIPS * PIP_VALUE)
         sl_dist = min(sl_dist, MAX_SL_PIPS * PIP_VALUE)
         sl = entry + sl_dist
-        risk = sl_dist
+
         below = [s for s in supports if s < entry - 5 * PIP_VALUE]
-        if below:
-            sup = max(below)
-            tp_dist = entry - sup
-            if tp_dist > MAX_TP_PIPS * PIP_VALUE:
-                tp_dist = MAX_TP_PIPS * PIP_VALUE
-            if tp_dist / risk >= MIN_RR:
-                tp = entry - tp_dist
-            else:
-                tp_dist = max(2 * risk, FALLBACK_TP_PIPS * PIP_VALUE)
-                tp_dist = min(tp_dist, MAX_TP_PIPS * PIP_VALUE)
-                tp = entry - tp_dist
-        else:
-            tp_dist = max(2 * risk, FALLBACK_TP_PIPS * PIP_VALUE)
-            tp_dist = min(tp_dist, MAX_TP_PIPS * PIP_VALUE)
-            tp = entry - tp_dist
+        room_pips = ((entry - max(below)) / PIP_VALUE) if below else TP_PIPS
+        if room_pips < 10:
+            return None
+        tp_pips = TP_PIPS
+        if below and room_pips < TP_PIPS:
+            tp_pips = max(15, room_pips)
+        tp = entry - tp_pips * PIP_VALUE
         be_price = entry - SPREAD_PER_OZ
-        return sl, tp, sl_dist / PIP_VALUE, tp_dist / PIP_VALUE, be_price
+        return sl, tp, sl_dist / PIP_VALUE, tp_pips, be_price
 
 def simulate_bitget(trade_signals, m5_list, cap):
     equity = cap
@@ -398,38 +376,26 @@ def simulate_bitget(trade_signals, m5_list, cap):
         start_ts = sig["ts"] + 300
         end_ts = sig["ts"] + MAX_HOLD_MINUTES * 60
 
-        outcome = None
-        exit_price = entry
-        be_active = False
-        cur_sl = sl
+        outcome = None; exit_price = entry; be_active = False; cur_sl = sl; last_c = entry
 
         for mts, mo, mh, ml, mc in m5_list:
             if mts < start_ts: continue
             if mts > end_ts: break
-
+            last_c = mc
             if decision == "BUY":
-                # Effective stop: higher of cur_sl and so_price (closer to entry)
                 eff_stop = max(cur_sl, so_price)
                 if ml <= eff_stop:
                     exit_price = eff_stop
                     outcome = "SL" if abs(eff_stop - cur_sl) < 1e-9 else "STOP_OUT"
-                    # spread cost still applies
                     break
-                # BE trigger check if not active
                 if not be_active and mh >= entry + BE_TRIGGER_PIPS * PIP_VALUE:
                     be_active = True
                     cur_sl = be_price
-                    # conservative: if same candle low hits BE price
                     if ml <= be_price:
-                        exit_price = be_price
-                        outcome = "BE"
-                        break
-                # TP check
+                        exit_price = be_price; outcome = "BE"; break
                 if mh >= tp:
-                    exit_price = tp
-                    outcome = "TP"
-                    break
-            else:  # SELL
+                    exit_price = tp; outcome = "TP"; break
+            else:
                 eff_stop = min(cur_sl, so_price)
                 if mh >= eff_stop:
                     exit_price = eff_stop
@@ -439,30 +405,19 @@ def simulate_bitget(trade_signals, m5_list, cap):
                     be_active = True
                     cur_sl = be_price
                     if mh >= be_price:
-                        exit_price = be_price
-                        outcome = "BE"
-                        break
+                        exit_price = be_price; outcome = "BE"; break
                 if ml <= tp:
-                    exit_price = tp
-                    outcome = "TP"
-                    break
+                    exit_price = tp; outcome = "TP"; break
 
         if outcome is None:
-            outcome = "TIME_STOP"
-            exit_price = mc
+            outcome = "TIME_STOP"; exit_price = last_c
 
-        # P/L includes spread
-        if decision == "BUY":
-            pnl = (exit_price - entry) * OZ - SPREAD_PER_OZ * OZ
-        else:
-            pnl = (entry - exit_price) * OZ - SPREAD_PER_OZ * OZ
-
+        pnl = (exit_price - entry) * OZ - SPREAD_PER_OZ * OZ if decision == "BUY" else (entry - exit_price) * OZ - SPREAD_PER_OZ * OZ
         equity += pnl
         taken.append({"outcome": outcome, "pnl": pnl, "equity_after": equity, "be": be_active})
         if equity > peak: peak = equity
         dd = (peak - equity) / peak * 100 if peak > 0 else 0
         if dd > max_dd: max_dd = dd
-
     return {"final": equity, "return_pct": (equity - cap)/cap*100 if cap>0 else 0, "max_dd": max_dd, "trades": taken}
 
 def main():
@@ -473,7 +428,7 @@ def main():
     if not WORKING_PROVIDER:
         print("ERROR: no working AI model"); return
 
-    print(f"King Class Exits v3 (Structural SL/TP + BE +10p) | ${STARTING_CAPITAL} | Bitget 2000x | Spread ${SPREAD_PER_OZ}/oz")
+    print(f"King Scalper v4 (15-30p TP | 10-15p SL | BE +15p) | ${STARTING_CAPITAL} | Bitget 2000x")
     h4 = fetch_tradfi(SYMBOL, "4h", 1500)
     h1 = fetch_tradfi(SYMBOL, "1h", 6000)
     m15 = fetch_tradfi(SYMBOL, "15m", 24000)
@@ -538,7 +493,7 @@ def main():
 
         candidates.append(found)
         last_cand_ts = found["ts"]
-        print(f"Candidate {len(candidates)}: {datetime.fromtimestamp(found['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {found['trend']} {found['touched'][0]}@{found['zone']:.2f} entry={found['entry']:.2f} dist={found['dist_pips']:.1f}p ATR={atr:.2f}")
+        print(f"Candidate {len(candidates)}: {datetime.fromtimestamp(found['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {found['trend']} {found['touched'][0]}@{found['zone']:.2f} entry={found['entry']:.2f}")
 
     print(f"\nFound {len(candidates)} candidates. Running Vision AI...\n")
 
@@ -546,20 +501,20 @@ def main():
     ai_errors = 0
 
     for idx, cand in enumerate(candidates):
-        print(f"[{idx+1}/{len(candidates)}] {datetime.fromtimestamp(cand['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {cand['trend']} {cand['touched'][0]}@{cand['zone']:.2f} entry={cand['entry']:.2f} dist={cand['dist_pips']:.1f}p")
+        print(f"[{idx+1}/{len(candidates)}] {datetime.fromtimestamp(cand['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {cand['trend']} {cand['touched'][0]}@{cand['zone']:.2f} entry={cand['entry']:.2f}")
         img_bytes = render_multiframe(cand["m4h_window"], cand["m1h_window"], cand["m15_window"],
                                       cand["supports"], cand["resistances"], cand["entry"], cand["ts"])
         text = ask_vision(build_prompt(cand), img_bytes)
         parsed = parse_ai_json(text)
         if not parsed:
-            print(f"  invalid JSON: {(text or '')[:80]}"); ai_errors += 1; time.sleep(SLEEP_BETWEEN_CALLS); continue
+            print(f"  invalid JSON"); ai_errors += 1; time.sleep(SLEEP_BETWEEN_CALLS); continue
 
         decision = (parsed.get("decision") or "WAIT").upper()
         conf = parsed.get("confidence", 0)
         pattern = parsed.get("pattern", "none")
         trigger = parsed.get("trigger_quality", "none")
         reason = parsed.get("reason", "")
-        print(f"  AI: {decision} conf={conf} pattern={pattern} trigger={trigger} | {reason[:80]}")
+        print(f"  AI: {decision} conf={conf} pattern={pattern} trigger={trigger}")
 
         valid = decision in ("BUY","SELL") and conf >= MIN_CONFIDENCE
         if valid:
@@ -568,25 +523,26 @@ def main():
         if valid:
             if not (trigger == "clean" or (trigger == "weak" and pattern in STRONG_PATTERNS)):
                 valid = False
-                print(f"  skipped: trigger={trigger} pattern={pattern}")
         if not valid:
             time.sleep(SLEEP_BETWEEN_CALLS); continue
 
-        entry = cand["entry"]
-        zone = cand["zone"]
-        sl, tp, sl_pips, tp_pips, be_price = compute_exits(decision, entry, zone, cand["supports"], cand["resistances"])
+        exits = compute_exits(decision, cand["entry"], cand["zone"], cand["supports"], cand["resistances"])
+        if exits is None:
+            print("  skipped: no room to next 1H zone (<10p)")
+            time.sleep(SLEEP_BETWEEN_CALLS); continue
+        sl, tp, sl_pips, tp_pips, be_price = exits
         rr = tp_pips / sl_pips if sl_pips > 0 else 0
 
         trade_signals.append({"idx": idx+1, "ts": cand["ts"], "decision": decision,
-                              "entry": entry, "sl": sl, "tp": tp, "be_price": be_price,
+                              "entry": cand["entry"], "sl": sl, "tp": tp, "be_price": be_price,
                               "pattern": pattern, "conf": conf, "reason": reason,
                               "sl_pips": sl_pips, "tp_pips": tp_pips, "rr": rr})
 
         chart_path = os.path.join(ARTIFACT_DIR, f"trade_{idx+1:02d}_{decision}.png")
         render_trade_chart(cand["m15_window"],
-                           {"decision": decision, "entry": entry, "sl": sl, "tp": tp, "be_price": be_price},
+                           {"decision": decision, "entry": cand["entry"], "sl": sl, "tp": tp, "be_price": be_price},
                            chart_path)
-        tg_photo(f"📊 *{SYMBOL} {decision}* {pattern} conf={conf}\nEntry {entry:.2f} | SL {sl:.2f} ({sl_pips:.0f}p) | TP {tp:.2f} ({tp_pips:.0f}p)\nBE after +10p @ {be_price:.2f} | RR {rr:.2f}", chart_path)
+        tg_photo(f"📊 *{SYMBOL} {decision}* {pattern} conf={conf}\nEntry {cand['entry']:.2f} | SL {sl:.2f} ({sl_pips:.0f}p) | TP {tp:.2f} ({tp_pips:.0f}p)\nBE +15p @ {be_price:.2f} | RR {rr:.2f}", chart_path)
         time.sleep(SLEEP_BETWEEN_CALLS)
 
     print(f"\n=== AI DONE: {len(trade_signals)} valid signals, {ai_errors} errors ===")
@@ -594,9 +550,9 @@ def main():
         avg_sl = sum(t["sl_pips"] for t in trade_signals)/len(trade_signals)
         avg_tp = sum(t["tp_pips"] for t in trade_signals)/len(trade_signals)
         avg_rr = sum(t["rr"] for t in trade_signals)/len(trade_signals)
-        print(f"Avg SL: {avg_sl:.0f}p (${avg_sl*PIP_VALUE:.2f}) | Avg TP: {avg_tp:.0f}p (${avg_tp*PIP_VALUE:.2f}) | Avg RR: {avg_rr:.2f}")
+        print(f"Avg SL: {avg_sl:.0f}p | Avg TP: {avg_tp:.0f}p | Avg RR: {avg_rr:.2f}")
 
-    print("=== BITGET 2000x SCALING (STRUCTURAL SL/TP + BE) ===")
+    print("=== BITGET 2000x SCALING (15-30p SCALPER) ===")
     print(f"{'Cap':>7} {'Taken':>6} {'TP':>3} {'SL':>3} {'SO':>3} {'BE':>3} {'TO':>3} {'Skip':>6} {'Final':>9} {'Return%':>9} {'MaxDD%':>7}")
     for cap in [10, 20, 50, 100, 500, 1000]:
         res = simulate_bitget(trade_signals, m5_list, cap)

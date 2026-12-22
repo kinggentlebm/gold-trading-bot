@@ -1,6 +1,5 @@
 import os, json, time, base64, io, re
 import requests
-import pandas as pd
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
@@ -25,31 +24,38 @@ LEVERAGE = 2000.0
 STOP_OUT_LEVEL = 0.50
 MIN_EQUITY = 1.0
 
-# ===== KING GBM PARAMS =====
-SMA_LEN_1H = 20
-SNR_LOOKBACK = 100
-SNR_SWING_WIN = 3
-SNR_CLUSTER_TOL = 0.005
-SNR_MIN_TOUCHES = 2
-TOUCH_TOL_UP = 0.003
-TOUCH_TOL_DOWN = 0.008
-SL_BUFFER_PCT = 0.0005
-MAX_HOLD_MINUTES = 120
+# ===== ZIGZAG / DETECTION =====
+ZZ_THRESHOLD_4H = 0.006    # 0.6% reversal on 4H -> ~$22 on Gold
+ZZ_THRESHOLD_1H = 0.004    # 0.4% reversal on 1H -> ~$15 on Gold
+ZONE_TOL_PCT = 0.004       # 0.4% clustering tolerance
+ZONE_MIN_TOUCHES = 2
+MAX_ZONES = 3
+TL_BODY_TOL = 0.005        # 0.5% body break tolerance
+TL_MIN_TOUCHES = 2
+
+# ===== RISK / MODES =====
+SWITCH_CAPITAL = 50.0
+LOW_MODE_LOTS = 0.03       # $10 mode: 3 x 0.01
+HIGH_MODE_L1 = 0.03
+HIGH_MODE_L2 = 0.03
+HIGH_MODE_L3 = 0.05
+LAYER_TP_BUFFER = 0.20
+
+PIP_VALUE = 0.10
+MIN_SL_PIPS = 15
+MAX_SL_PIPS_LOW = 20       # $10 mode tight cap
+MAX_SL_PIPS_HIGH = 60      # $50+ mode
+MIN_RR = 1.2
+FALLBACK_TP_PIPS = 30
+MAX_HOLD_MINUTES = 180
 MIN_CONFIDENCE = 70
 MAX_ZONE_DIST_PIPS = 12
-PIP_VALUE = 0.10
-
-# ===== DYNAMIC MODE =====
-SWITCH_CAPITAL = 50.0
-LOW_MODE_LOTS = 0.03         # $10 mode: 3 x 0.01
-HIGH_MODE_L1 = 0.03          # $50+ L1: 3 x 0.01
-HIGH_MODE_L2 = 0.03          # $50+ L2: 3 x 0.01
-HIGH_MODE_L3 = 0.05          # $50+ L3: 5 x 0.01
-LAYER_TP_BUFFER = 0.20       # "little above/below" = 2 pips
+MAX_RISK_PCT_LOW = 0.45    # max SL risk as % of equity in $10 mode
+MAX_RISK_PCT_HIGH = 0.10   # max SL risk as % of equity in $50+ mode
 
 STRONG_PATTERNS = {"double_bottom","double_top","h_and_s","ih_and_s","trendline","rbs","sbr","triangle","wedge","flag"}
 
-MAX_CANDIDATES = 20
+MAX_CANDIDATES = 15
 SAMPLE_DAYS = 30
 ENTRY_COOLDOWN_HOURS = 4
 SLEEP_BETWEEN_CALLS = 8
@@ -119,140 +125,185 @@ def fetch_tradfi(symbol, kline_type, limit=1000):
         time.sleep(0.1)
     return out
 
-def detect_pivots(candles, w=SNR_SWING_WIN):
-    """Return (highs, lows) lists of (idx, price)"""
-    highs, lows = [], []
+# ================= ZIGZAG =================
+def zigzag_pivots(candles, threshold_pct):
+    """Alternating major highs and lows. Only significant reversals."""
     n = len(candles)
-    for i in range(w, n - w):
-        win_h = [c["h"] for c in candles[i-w:i+w+1]]
-        win_l = [c["l"] for c in candles[i-w:i+w+1]]
-        if candles[i]["h"] == max(win_h):
-            highs.append((i, candles[i]["h"]))
-        if candles[i]["l"] == min(win_l):
-            lows.append((i, candles[i]["l"]))
-    return highs, lows
+    if n < 3: return []
+    pivots = []
+    direction = None
+    extreme_idx = 0
+    extreme = candles[0]["c"]
+    
+    for i in range(1, n):
+        c = candles[i]
+        if direction is None:
+            if (c["h"] - extreme) / extreme >= threshold_pct:
+                direction = "up"; extreme = c["h"]; extreme_idx = i
+            elif (extreme - c["l"]) / extreme >= threshold_pct:
+                direction = "down"; extreme = c["l"]; extreme_idx = i
+        elif direction == "up":
+            if c["h"] > extreme:
+                extreme = c["h"]; extreme_idx = i
+            elif (extreme - c["l"]) / extreme >= threshold_pct:
+                pivots.append((extreme_idx, extreme, "H"))
+                direction = "down"; extreme = c["l"]; extreme_idx = i
+        elif direction == "down":
+            if c["l"] < extreme:
+                extreme = c["l"]; extreme_idx = i
+            elif (c["h"] - extreme) / extreme >= threshold_pct:
+                pivots.append((extreme_idx, extreme, "L"))
+                direction = "up"; extreme = c["h"]; extreme_idx = i
+    
+    if direction == "up":
+        pivots.append((extreme_idx, extreme, "H"))
+    elif direction == "down":
+        pivots.append((extreme_idx, extreme, "L"))
+    return pivots
 
-def cluster_pivots(prices, tol=SNR_CLUSTER_TOL, min_t=SNR_MIN_TOUCHES):
+def label_pivots(pivots):
+    """Attach HH/HL/LH/LL label by comparing to previous same-type pivot."""
+    out = []
+    for i, (idx, price, ptype) in enumerate(pivots):
+        label = ""
+        for j in range(i-1, -1, -1):
+            if pivots[j][2] == ptype:
+                prev_price = pivots[j][1]
+                if ptype == "H":
+                    label = "HH" if price > prev_price else "LH"
+                else:
+                    label = "HL" if price > prev_price else "LL"
+                break
+        out.append((idx, price, ptype, label))
+    return out
+
+def find_major_zones(pivots, max_zones=MAX_ZONES, tol=ZONE_TOL_PCT, min_touches=ZONE_MIN_TOUCHES):
+    """Cluster pivot prices into major SNR zones, keep top N by touch count."""
+    prices = sorted(p[1] for p in pivots)
     if not prices: return []
-    prices = sorted(prices)
     clusters = []
     for p in prices:
         if clusters and abs(p - clusters[-1][-1]) / clusters[-1][-1] <= tol:
             clusters[-1].append(p)
         else:
             clusters.append([p])
-    return [sum(cl)/len(cl) for cl in clusters if len(cl) >= min_t]
+    major = [c for c in clusters if len(c) >= min_touches]
+    major.sort(key=lambda c: -len(c))
+    return [sum(c) / len(c) for c in major[:max_zones]]
 
-def fit_trendline(points):
-    """Fit line through last 2-3 points. Returns (slope, intercept) in (x, price) space."""
-    if len(points) < 2: return None
-    if len(points) >= 3:
-        pts = points[-3:]
+def fit_trendline(candles, pivots, ptype):
+    """Fit line through last 2-3 same-type pivots, validate no body breaks."""
+    same = [p for p in pivots if p[2] == ptype]
+    if len(same) < TL_MIN_TOUCHES: return None
+    for n in [2, 3]:
+        if len(same) < n: continue
+        pts = same[-n:]
         xs = np.array([p[0] for p in pts], dtype=float)
         ys = np.array([p[1] for p in pts], dtype=float)
         try:
             slope, intercept = np.polyfit(xs, ys, 1)
-            pred = slope * xs + intercept
-            max_err = np.max(np.abs(ys - pred) / ys)
-            if max_err < 0.005:
-                return (float(slope), float(intercept))
-        except: pass
-    p1, p2 = points[-2], points[-1]
-    if p2[0] == p1[0]: return None
-    slope = (p2[1] - p1[1]) / (p2[0] - p1[0])
-    intercept = p1[1] - slope * p1[0]
-    return (float(slope), float(intercept))
+        except Exception:
+            continue
+        # Body-break validation
+        ok = True
+        for i, c in enumerate(candles):
+            lv = slope * i + intercept
+            if ptype == "H" and c["c"] > lv * (1 + TL_BODY_TOL):
+                ok = False; break
+            if ptype == "L" and c["c"] < lv * (1 - TL_BODY_TOL):
+                ok = False; break
+        if not ok: continue
+        # Slope sanity: not absurd
+        if abs(slope) > candles[0]["c"] * 0.03: continue
+        return {"slope": float(slope), "intercept": float(intercept),
+                "x_start": int(pts[0][0]), "touches": n}
+    return None
 
 def compute_atr(candles, n=14):
     if len(candles) < n + 1: return None
     trs = []
     for k in range(1, len(candles)):
-        c = candles[k]
-        prev = candles[k-1]["c"]
+        c = candles[k]; prev = candles[k-1]["c"]
         trs.append(max(c["h"]-c["l"], abs(c["h"]-prev), abs(c["l"]-prev)))
     return sum(trs[-n:]) / n
 
-def draw_lineup_panel(ax, candles, title):
-    """Draw candles + trendlines + SNR boxes + HH/HL labels."""
+# ================= DRAWING =================
+def draw_panel(ax, candles, title, pivots, tl_upper, tl_lower, sup_zones, res_zones):
+    plt.style.use("dark_background")
     n = len(candles)
-    if n < 20:
-        ax.text(0.5, 0.5, "Not enough data", transform=ax.transAxes, ha="center")
-        ax.set_title(title, fontsize=10, color="white")
-        return {"highs": [], "lows": [], "res_zones": [], "sup_zones": []}
-    
-    # Candles
     for i, c in enumerate(candles):
         color = "#26a69a" if c["c"] >= c["o"] else "#ef5350"
         ax.plot([i, i], [c["l"], c["h"]], color=color, linewidth=0.5, alpha=0.9)
-        body_top = max(c["o"], c["c"])
-        body_bot = min(c["o"], c["c"])
-        ax.plot([i, i], [body_bot, body_top], color=color, linewidth=1.2)
+        ax.plot([i, i], [min(c["o"], c["c"]), max(c["o"], c["c"])], color=color, linewidth=1.4)
     
-    highs, lows = detect_pivots(candles, SNR_SWING_WIN)
-    
-    # Trendlines
-    upper_fit = fit_trendline(highs)
-    lower_fit = fit_trendline(lows)
-    x_end = n + 15
-    
-    if upper_fit is not None:
-        slope, intercept = upper_fit
-        x_start = highs[-2][0] if len(highs) >= 2 else 0
-        y_start = slope * x_start + intercept
-        y_end = slope * x_end + intercept
-        ax.plot([x_start, x_end], [y_start, y_end], color="white", linewidth=1.3, alpha=0.75)
-    
-    if lower_fit is not None:
-        slope, intercept = lower_fit
-        x_start = lows[-2][0] if len(lows) >= 2 else 0
-        y_start = slope * x_start + intercept
-        y_end = slope * x_end + intercept
-        ax.plot([x_start, x_end], [y_start, y_end], color="white", linewidth=1.3, alpha=0.75)
-    
-    # SNR boxes
-    res_zones = cluster_pivots([p for _, p in highs])
-    sup_zones = cluster_pivots([p for _, p in lows])
+    # Shaded major SNR zones only (2-3 boxes)
     for z in res_zones:
-        half = z * 0.0025
-        ax.fill_between([0, x_end], z - half, z + half, color="#ef5350", alpha=0.18)
+        half = z * 0.002
+        ax.axhspan(z - half, z + half, color="#ef5350", alpha=0.18)
+        ax.axhline(z, color="#ef5350", linestyle="--", linewidth=1.0, alpha=0.65)
     for z in sup_zones:
-        half = z * 0.0025
-        ax.fill_between([0, x_end], z - half, z + half, color="#26a69a", alpha=0.18)
+        half = z * 0.002
+        ax.axhspan(z - half, z + half, color="#26a69a", alpha=0.18)
+        ax.axhline(z, color="#26a69a", linestyle="--", linewidth=1.0, alpha=0.65)
     
-    # HH/HL/LH/LL labels
-    if len(highs) >= 2:
-        last_h = highs[-4:]
-        for idx in range(1, len(last_h)):
-            i, price = last_h[idx]
-            prev_price = last_h[idx-1][1]
-            label = "HH" if price > prev_price else "LH"
-            ax.text(i, price + price * 0.0015, label, color="yellow", fontsize=7, ha="center", va="bottom")
-    if len(lows) >= 2:
-        last_l = lows[-4:]
-        for idx in range(1, len(last_l)):
-            i, price = last_l[idx]
-            prev_price = last_l[idx-1][1]
-            label = "HL" if price > prev_price else "LL"
-            ax.text(i, price - price * 0.0015, label, color="cyan", fontsize=7, ha="center", va="top")
+    # Validated trendlines (white)
+    x_end = n + 8
+    if tl_upper:
+        s, i0 = tl_upper["slope"], tl_upper["intercept"]
+        x0 = tl_upper["x_start"]
+        ax.plot([x0, x_end], [s*x0 + i0, s*x_end + i0], color="white", linewidth=1.4, alpha=0.85)
+    if tl_lower:
+        s, i0 = tl_lower["slope"], tl_lower["intercept"]
+        x0 = tl_lower["x_start"]
+        ax.plot([x0, x_end], [s*x0 + i0, s*x_end + i0], color="white", linewidth=1.4, alpha=0.85)
     
-    # Current price line
+    # HH/HL labels only on major zigzag pivots
+    for idx, price, ptype, label in pivots:
+        if not label: continue
+        color = "yellow" if ptype == "H" else "cyan"
+        offset = price * 0.002
+        if ptype == "H":
+            ax.text(idx, price + offset, label, color=color, fontsize=7,
+                    ha="center", va="bottom", fontweight="bold")
+        else:
+            ax.text(idx, price - offset, label, color=color, fontsize=7,
+                    ha="center", va="top", fontweight="bold")
+    
+    # Current price
     current = candles[-1]["c"]
-    ax.axhline(current, color="cyan", linestyle="-", linewidth=1.0, alpha=0.8)
-    ax.text(x_end, current, f" {current:.2f}", color="cyan", fontsize=8, va="center", ha="left")
+    ax.axhline(current, color="cyan", linestyle="-", linewidth=1.0, alpha=0.85)
+    ax.text(x_end, current, f" {current:.2f}", color="cyan", fontsize=9, va="center", ha="left", fontweight="bold")
     
-    ax.set_title(title, fontsize=10, color="white")
+    ax.set_title(title, fontsize=10, color="white", pad=8)
+    ax.set_xlim(-2, n + 12)
     ax.set_xticks([])
-    ax.grid(alpha=0.12, color="gray")
-    return {"highs": highs, "lows": lows, "res_zones": res_zones, "sup_zones": sup_zones,
-            "upper_fit": upper_fit, "lower_fit": lower_fit}
+    ax.grid(alpha=0.15, color="gray")
+    ax.set_facecolor("#0d1117")
 
-def render_lineup(m4h, m1h, ts, entry, decision_label="?"):
+def analyze_panel(candles, threshold):
+    """Compute all drawing elements for a panel."""
+    pivots_raw = zigzag_pivots(candles, threshold)
+    pivots = label_pivots(pivots_raw)
+    tl_upper = fit_trendline(candles, pivots, "H")
+    tl_lower = fit_trendline(candles, pivots, "L")
+    sup_zones = find_major_zones([p for p in pivots if p[2] == "L"])
+    res_zones = find_major_zones([p for p in pivots if p[2] == "H"])
+    return {"pivots": pivots, "tl_upper": tl_upper, "tl_lower": tl_lower,
+            "sup_zones": sup_zones, "res_zones": res_zones}
+
+def render_lineup(m4h, m1h, ts, entry):
     plt.style.use("dark_background")
     fig, axes = plt.subplots(2, 1, figsize=(14, 10))
+    info_4h = analyze_panel(m4h, ZZ_THRESHOLD_4H)
+    info_1h = analyze_panel(m1h, ZZ_THRESHOLD_1H)
     ts_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    info_4h = draw_lineup_panel(axes[0], m4h[-100:], f"4H — {SYMBOL} — {ts_str}")
-    info_1h = draw_lineup_panel(axes[1], m1h[-100:], f"1H — Setup @ {entry:.2f}")
-    fig.suptitle(f"King GBM Lineup | {decision_label}", fontsize=12, color="white")
+    draw_panel(axes[0], m4h, f"4H — {SYMBOL} — {ts_str}",
+               info_4h["pivots"], info_4h["tl_upper"], info_4h["tl_lower"],
+               info_4h["sup_zones"], info_4h["res_zones"])
+    draw_panel(axes[1], m1h, f"1H — Setup @ {entry:.2f}",
+               info_1h["pivots"], info_1h["tl_upper"], info_1h["tl_lower"],
+               info_1h["sup_zones"], info_1h["res_zones"])
+    fig.suptitle("King GBM Lineup", fontsize=13, color="white")
     fig.tight_layout()
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=70, bbox_inches="tight", facecolor="black")
@@ -266,17 +317,21 @@ def render_trade_chart(m15_window, trade, out_path):
         color = "#26a69a" if c["c"] >= c["o"] else "#ef5350"
         ax.plot([i, i], [c["l"], c["h"]], color=color, linewidth=0.6)
         ax.plot([i, i], [min(c["o"], c["c"]), max(c["o"], c["c"])], color=color, linewidth=1.3)
-    ax.axhline(trade["entry"], color="cyan", linestyle="-", linewidth=1.3, label=f"Entry {trade['entry']:.2f}")
-    ax.axhline(trade["sl"], color="red", linestyle="--", linewidth=1.3, label=f"SL {trade['sl']:.2f}")
-    ax.axhline(trade["tp"], color="green", linestyle="--", linewidth=1.3, label=f"TP {trade['tp']:.2f}")
+    ax.axhline(trade["entry"], color="cyan", linestyle="-", linewidth=1.3,
+               label=f"Entry {trade['entry']:.2f}")
+    ax.axhline(trade["sl"], color="red", linestyle="--", linewidth=1.3,
+               label=f"SL {trade['sl']:.2f} ({trade.get('sl_pips', 0):.0f}p)")
+    ax.axhline(trade["tp"], color="green", linestyle="--", linewidth=1.3,
+               label=f"TP {trade['tp']:.2f} ({trade.get('tp_pips', 0):.0f}p)")
     ax.set_title(f"{SYMBOL} {trade['decision']} | Entry {trade['entry']:.2f}", fontsize=10, color="white")
     ax.set_xticks([])
-    ax.grid(alpha=0.12, color="gray")
+    ax.grid(alpha=0.15, color="gray")
     ax.legend(loc="upper left", fontsize=8)
     fig.savefig(out_path, format="png", dpi=80, bbox_inches="tight", facecolor="black")
     plt.close(fig)
     return out_path
 
+# ================= AI =================
 WORKING_PROVIDER = None
 WORKING_MODEL = None
 
@@ -386,50 +441,112 @@ def parse_ai_json(text):
 def build_prompt(cand):
     return f"""You are King GBM, a Gold SCALPER (15-30 pips, 2h max).
 
-You are looking at 2 panels:
-- TOP: 4H chart with drawn diagonal trendlines (upper through recent swing highs, lower through recent swing lows), shaded SNR boxes (red resistance, green support), HH/HL/LH/LL labels on major swings
-- BOTTOM: 1H chart with same drawings, showing the current setup touch
+You see two panels:
+- TOP: 4H with ZigZag major pivots, validated white diagonal trendlines through major highs/lows, shaded major SNR boxes (red resistance, green support), HH/HL/LH/LL labels
+- BOTTOM: 1H with same drawings
 
-Setup being considered:
+Setup being evaluated:
+- 1H close (entry candidate): {cand['entry']:.2f}
+- 1H touch zone: {cand['touched'][0]} @ {cand['zone']:.2f} (distance {cand['dist_pips']:.1f} pips)
 - 1H trend (SMA20): {cand['trend']}
-- Current 1H/15m close: {cand['entry']:.2f}
-- Touching 1H {cand['touched'][0]} zone at {cand['zone']:.2f}
-- Distance: {cand['dist_pips']:.1f} pips
 
-Rules for confirmation:
-1. LOOK AT THE DRAWN TRENDLINES - do price and structure respect them?
-2. LOOK AT THE SNR BOXES - is the current touch at a shaded box (strong zone)?
-3. HH/HL/LH/LL labels - does the 1H/4H structure align with the trade direction?
-4. Any chart pattern visible (double bottom/top, H&S, wedge, triangle, flag, trendline bounce)?
-5. Direction: BUY if 1H trend UP + support zone + bullish structure. SELL if 1H trend DOWN + resistance zone + bearish structure.
-6. Confidence 70+ for clear setups, 80+ for textbook.
+Rules:
+1. Look at the WHITE TRENDLINES - does price respect them (bounce from lower, reject from upper, or break them cleanly)?
+2. Look at the SHADED MAJOR SNR BOXES - is the touch inside one? That is the strong zone.
+3. HH/HL/LH/LL labels - is the 1H structure aligned with the trade direction?
+4. Any clear pattern from the drawn structure: double top/bottom, H&S, wedge, triangle, flag, trendline bounce.
+5. Direction: BUY only if 1H trend UP + at support box. SELL only if 1H trend DOWN + at resistance box.
+6. If anything is unclear, return WAIT.
 
 Return ONLY JSON:
 {{"decision":"BUY"|"SELL"|"WAIT","confidence":0-100,"pattern":"double_bottom"|"double_top"|"h_and_s"|"ih_and_s"|"trendline"|"rbs"|"sbr"|"triangle"|"wedge"|"flag"|"none","trigger_quality":"clean"|"weak"|"none","reason":"short"}}
 """
 
+# ================= EXITS =================
+def check_15m_rejection(m15, zone, direction):
+    """Recent 15m candle must show rejection wick at zone."""
+    if len(m15) < 3: return None
+    for c in m15[-3:]:
+        body = abs(c["c"] - c["o"]) or 0.0001
+        if direction == "BUY":
+            lw = min(c["o"], c["c"]) - c["l"]
+            if lw >= body * 1.2 and c["l"] <= zone * 1.002:
+                return c
+        else:
+            uw = c["h"] - max(c["o"], c["c"])
+            if uw >= body * 1.2 and c["h"] >= zone * 0.998:
+                return c
+    return None
+
+def compute_exits(decision, entry, zone, rej_candle, sup_zones, res_zones, equity):
+    """Structural SL beyond rejection wick; TP at next opposing zone or 1.5R."""
+    is_low_mode = equity < SWITCH_CAPITAL
+    max_sl_pips = MAX_SL_PIPS_LOW if is_low_mode else MAX_SL_PIPS_HIGH
+    max_risk_pct = MAX_RISK_PCT_LOW if is_low_mode else MAX_RISK_PCT_HIGH
+    
+    if decision == "BUY":
+        sl_raw = rej_candle["l"] - 5 * PIP_VALUE
+        sl_dist = entry - sl_raw
+        if sl_dist < MIN_SL_PIPS * PIP_VALUE:
+            sl_dist = MIN_SL_PIPS * PIP_VALUE
+        if sl_dist > max_sl_pips * PIP_VALUE:
+            return None
+        sl = entry - sl_dist
+        above = [r for r in res_zones if r > entry + 5 * PIP_VALUE]
+        if above:
+            tp_raw = min(above)
+            tp_dist = tp_raw - entry
+        else:
+            tp_dist = FALLBACK_TP_PIPS * PIP_VALUE
+        if tp_dist < MIN_RR * sl_dist:
+            tp_dist = MIN_RR * 1.3 * sl_dist
+        tp = entry + tp_dist
+    else:
+        sl_raw = rej_candle["h"] + 5 * PIP_VALUE
+        sl_dist = sl_raw - entry
+        if sl_dist < MIN_SL_PIPS * PIP_VALUE:
+            sl_dist = MIN_SL_PIPS * PIP_VALUE
+        if sl_dist > max_sl_pips * PIP_VALUE:
+            return None
+        sl = entry + sl_dist
+        below = [s for s in sup_zones if s < entry - 5 * PIP_VALUE]
+        if below:
+            tp_raw = max(below)
+            tp_dist = entry - tp_raw
+        else:
+            tp_dist = FALLBACK_TP_PIPS * PIP_VALUE
+        if tp_dist < MIN_RR * sl_dist:
+            tp_dist = MIN_RR * 1.3 * sl_dist
+        tp = entry - tp_dist
+    
+    # Risk check for account
+    oz_l1 = LOW_MODE_LOTS * CONTRACT_SIZE
+    potential_loss = sl_dist * oz_l1
+    if potential_loss / equity > max_risk_pct:
+        return None
+    
+    return {"sl": sl, "tp": tp,
+            "sl_pips": sl_dist / PIP_VALUE, "tp_pips": tp_dist / PIP_VALUE,
+            "rr": tp_dist / sl_dist if sl_dist > 0 else 0}
+
+# ================= SIMULATION =================
 def simulate_trade(sig, m5_list, equity_start):
-    """Simulate trade with dynamic mode. Returns (total_pnl, outcomes)."""
-    decision = sig["decision"]
-    entry = sig["entry"]
-    sl = sig["sl"]
-    tp_l1 = sig["tp"]
+    decision = sig["decision"]; entry = sig["entry"]
+    sl = sig["sl"]; tp_l1 = sig["tp"]
     
     if equity_start < SWITCH_CAPITAL:
-        # $10 mode: 3 x 0.01 at entry, no layers
         layers = [{"entry": entry, "oz": LOW_MODE_LOTS, "tp": tp_l1, "active": True, "level": 1}]
         mode_used = "low"
     else:
-        # $50+ mode: 3 layers
         sl_dist = abs(entry - sl)
         if decision == "BUY":
-            l2_trig = entry - sl_dist * (1/3)
-            l3_trig = entry - sl_dist * (2/3)
+            l2_trig = entry - sl_dist / 3
+            l3_trig = entry - sl_dist * 2/3
             l2_tp = entry - LAYER_TP_BUFFER
             l3_tp = l2_trig - LAYER_TP_BUFFER
         else:
-            l2_trig = entry + sl_dist * (1/3)
-            l3_trig = entry + sl_dist * (2/3)
+            l2_trig = entry + sl_dist / 3
+            l3_trig = entry + sl_dist * 2/3
             l2_tp = entry + LAYER_TP_BUFFER
             l3_tp = l2_trig + LAYER_TP_BUFFER
         layers = [
@@ -450,60 +567,49 @@ def simulate_trade(sig, m5_list, equity_start):
         if mts > end_ts: break
         last_c = mc
         
-        # Activations first
+        # Layer activation
         for layer in layers:
-            if layer["active"]: continue
-            if "trigger" not in layer: continue
+            if layer["active"] or "trigger" not in layer: continue
             trig = layer["trigger"]
-            if decision == "BUY":
-                if ml <= trig: layer["active"] = True
-            else:
-                if mh >= trig: layer["active"] = True
+            if decision == "BUY" and ml <= trig: layer["active"] = True
+            elif decision == "SELL" and mh >= trig: layer["active"] = True
         
         # SL check
         sl_hit = (ml <= sl) if decision == "BUY" else (mh >= sl)
         if sl_hit:
             for layer in layers:
-                if layer["active"]:
-                    if decision == "BUY":
-                        pnl = (sl - layer["entry"]) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
-                    else:
-                        pnl = (layer["entry"] - sl) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
-                    total_pnl += pnl
-                    outcomes.append({"level": layer["level"], "outcome": "SL", "pnl": pnl})
-                    layer["active"] = False
+                if not layer["active"]: continue
+                pnl = ((sl - layer["entry"]) if decision == "BUY" else (layer["entry"] - sl)) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
+                total_pnl += pnl
+                outcomes.append({"level": layer["level"], "outcome": "SL", "pnl": pnl})
+                layer["active"] = False
             break
         
-        # TP check for active layers
+        # TP per layer
         for layer in layers:
             if not layer["active"]: continue
             tp = layer["tp"]
             tp_hit = (mh >= tp) if decision == "BUY" else (ml <= tp)
             if tp_hit:
-                if decision == "BUY":
-                    pnl = (tp - layer["entry"]) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
-                else:
-                    pnl = (layer["entry"] - tp) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
+                pnl = ((tp - layer["entry"]) if decision == "BUY" else (layer["entry"] - tp)) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
                 total_pnl += pnl
                 outcomes.append({"level": layer["level"], "outcome": "TP", "pnl": pnl})
                 layer["active"] = False
         
-        if not any(layer["active"] for layer in layers):
+        if not any(l["active"] for l in layers):
             break
     
-    # Time-stop remaining
+    # Time stop
     for layer in layers:
-        if layer["active"]:
-            if decision == "BUY":
-                pnl = (last_c - layer["entry"]) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
-            else:
-                pnl = (layer["entry"] - last_c) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
-            total_pnl += pnl
-            outcomes.append({"level": layer["level"], "outcome": "TIME_STOP", "pnl": pnl})
-            layer["active"] = False
+        if not layer["active"]: continue
+        pnl = ((last_c - layer["entry"]) if decision == "BUY" else (layer["entry"] - last_c)) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
+        total_pnl += pnl
+        outcomes.append({"level": layer["level"], "outcome": "TIME_STOP", "pnl": pnl})
+        layer["active"] = False
     
     return {"pnl": total_pnl, "outcomes": outcomes, "mode": mode_used}
 
+# ================= MAIN =================
 def main():
     global WORKING_PROVIDER, WORKING_MODEL
     if not GROQ_API_KEY and not GEMINI_API_KEY:
@@ -512,7 +618,7 @@ def main():
     if not WORKING_PROVIDER:
         print("ERROR: no working AI model"); return
 
-    print(f"King GBM Gold v5 | Dynamic $10/$50 mode | ${STARTING_CAPITAL} | Bitget 2000x")
+    print(f"King GBM v6 | ZigZag + validated trendlines | ${STARTING_CAPITAL} | Bitget 2000x")
     h4 = fetch_tradfi(SYMBOL, "4h", 500)
     h1 = fetch_tradfi(SYMBOL, "1h", 2500)
     m15 = fetch_tradfi(SYMBOL, "15m", 6000)
@@ -526,62 +632,70 @@ def main():
     candidates = []
     last_cand_ts = 0
 
-    for i in range(SNR_LOOKBACK + SMA_LEN_1H, len(h1)):
+    for i in range(150, len(h1)):
         hour_ts = h1[i]["t"]
         if hour_ts < start_ts: continue
         if len(candidates) >= MAX_CANDIDATES: break
         if hour_ts - last_cand_ts < ENTRY_COOLDOWN_HOURS * 3600: continue
-
-        h1_closed = h1[i - SNR_LOOKBACK:i]
-        if len(h1_closed) < SMA_LEN_1H: continue
-        sma20 = sum(c["c"] for c in h1[i - SMA_LEN_1H:i]) / SMA_LEN_1H
+        
+        h1_prior = h1[i-150:i]
+        if len(h1_prior) < 100: continue
+        sma20 = sum(c["c"] for c in h1[i-20:i]) / 20
         prev_close = h1[i-1]["c"]
         trend = "up" if prev_close > sma20 else "down"
         
-        highs_h, lows_h = detect_pivots(h1_closed, SNR_SWING_WIN)
-        supports = cluster_pivots([p for _, p in lows_h])
-        resistances = cluster_pivots([p for _, p in highs_h])
-
+        # Use ZigZag major pivots only for zones
+        pvt = zigzag_pivots(h1_prior, ZZ_THRESHOLD_1H)
+        sup_zones = find_major_zones([p for p in pvt if p[2] == "L"])
+        res_zones = find_major_zones([p for p in pvt if p[2] == "H"])
+        
         hour_m5 = [c for c in m5 if c["t"] >= hour_ts and c["t"] < hour_ts + 3600]
         if not hour_m5: continue
-
+        
         found = None
         if trend == "up":
             for c5 in hour_m5:
-                for sup in supports:
-                    if abs(c5["c"] - sup) / PIP_VALUE <= MAX_ZONE_DIST_PIPS and c5["l"] <= sup * (1 + TOUCH_TOL_UP):
-                        found = {"ts": c5["t"], "entry": c5["c"], "zone": sup,
-                                 "touched": ("support", sup), "trend": trend,
-                                 "supports": supports, "resistances": resistances,
-                                 "dist_pips": abs(c5["c"] - sup) / PIP_VALUE}
+                for z in sup_zones:
+                    if abs(c5["c"] - z) / PIP_VALUE <= MAX_ZONE_DIST_PIPS and c5["l"] <= z * 1.003:
+                        found = {"ts": c5["t"], "entry": c5["c"], "zone": z,
+                                 "touched": ("support", z), "trend": trend,
+                                 "sup_zones": sup_zones, "res_zones": res_zones,
+                                 "dist_pips": abs(c5["c"] - z) / PIP_VALUE}
                         break
                 if found: break
         else:
             for c5 in hour_m5:
-                for res in resistances:
-                    if abs(c5["c"] - res) / PIP_VALUE <= MAX_ZONE_DIST_PIPS and c5["h"] >= res * (1 - TOUCH_TOL_DOWN):
-                        found = {"ts": c5["t"], "entry": c5["c"], "zone": res,
-                                 "touched": ("resistance", res), "trend": trend,
-                                 "supports": supports, "resistances": resistances,
-                                 "dist_pips": abs(c5["c"] - res) / PIP_VALUE}
+                for z in res_zones:
+                    if abs(c5["c"] - z) / PIP_VALUE <= MAX_ZONE_DIST_PIPS and c5["h"] >= z * 0.997:
+                        found = {"ts": c5["t"], "entry": c5["c"], "zone": z,
+                                 "touched": ("resistance", z), "trend": trend,
+                                 "sup_zones": sup_zones, "res_zones": res_zones,
+                                 "dist_pips": abs(c5["c"] - z) / PIP_VALUE}
                         break
                 if found: break
-
+        
         if not found or is_news_window(found["ts"]): continue
-
+        
+        # Check 15m rejection at zone
         m15_prior = [c for c in m15 if c["t"] <= found["ts"]]
-        atr = compute_atr(m15_prior[-20:])
-        if atr is None or atr <= 0: continue
-        found["atr"] = atr
+        if len(m15_prior) < 20: continue
+        direction = "BUY" if trend == "up" else "SELL"
+        rej = check_15m_rejection(m15_prior, found["zone"], direction)
+        if not rej:
+            # Also try SELL rejection if trend didn't match
+            continue
+        
+        found["rej_candle"] = rej
         found["m15_window"] = m15_prior[-120:]
-        found["m1h_window"] = h1[i-100:i]  # last 100 1H candles
+        found["m1h_window"] = h1[i-100:i]
         found["m4h_window"] = [c for c in h4 if c["t"] <= found["ts"]][-100:]
-
+        found["atr"] = compute_atr(m15_prior[-20:])
+        
         candidates.append(found)
         last_cand_ts = found["ts"]
         print(f"Candidate {len(candidates)}: {datetime.fromtimestamp(found['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {found['trend']} {found['touched'][0]}@{found['zone']:.2f} entry={found['entry']:.2f}")
 
-    print(f"\nFound {len(candidates)} candidates. Running Vision AI with 4H+1H lineup charts...\n")
+    print(f"\nFound {len(candidates)} candidates. Running Vision AI...\n")
 
     trade_signals = []
     ai_errors = 0
@@ -589,40 +703,34 @@ def main():
     for idx, cand in enumerate(candidates):
         print(f"[{idx+1}/{len(candidates)}] {datetime.fromtimestamp(cand['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {cand['trend']} {cand['touched'][0]}@{cand['zone']:.2f} entry={cand['entry']:.2f}")
         
-        # Render lineup (4H + 1H panels with trendlines, boxes, HH/HL)
         lineup_png, info_4h, info_1h = render_lineup(
-            cand["m4h_window"], cand["m1h_window"], cand["ts"], cand["entry"], "pending AI"
+            cand["m4h_window"], cand["m1h_window"], cand["ts"], cand["entry"]
         )
+        lineup_path = os.path.join(ARTIFACT_DIR, f"lineup_{idx+1:02d}.png")
+        with open(lineup_path, "wb") as f: f.write(lineup_png)
         
-        # Run AI
         text = ask_vision(build_prompt(cand), lineup_png)
         parsed = parse_ai_json(text)
         
         if not parsed:
-            print(f"  invalid JSON")
-            lineup_path = os.path.join(ARTIFACT_DIR, f"lineup_{idx+1:02d}_error.png")
-            with open(lineup_path, "wb") as f: f.write(lineup_png)
-            tg_photo(f"#{idx+1} — AI error (no verdict)\nTouch @ {cand['entry']:.2f}", lineup_path)
+            print(f"  AI error")
+            tg_photo(f"#{idx+1} — AI error\nTouch @ {cand['entry']:.2f}", lineup_path)
             ai_errors += 1
-            time.sleep(SLEEP_BETWEEN_CALLS)
-            continue
+            time.sleep(SLEEP_BETWEEN_CALLS); continue
         
         decision = (parsed.get("decision") or "WAIT").upper()
         conf = parsed.get("confidence", 0)
         pattern = parsed.get("pattern", "none")
         trigger = parsed.get("trigger_quality", "none")
         reason = parsed.get("reason", "")
-        print(f"  AI: {decision} conf={conf} pattern={pattern} trigger={trigger} | {reason[:80]}")
+        print(f"  AI: {decision} conf={conf} pattern={pattern} trigger={trigger}")
         
-        # Send lineup with AI verdict in caption
-        lineup_path = os.path.join(ARTIFACT_DIR, f"lineup_{idx+1:02d}_{decision}.png")
-        with open(lineup_path, "wb") as f: f.write(lineup_png)
+        # Send lineup with verdict
         tg_photo(
-            f"#{idx+1} *{decision}* (conf {conf})\nPattern: {pattern} | Trigger: {trigger}\nTouch @ {cand['entry']:.2f} ({cand['trend']} 1H)",
+            f"#{idx+1} *{decision}* (conf {conf}) {pattern}\nTouch @ {cand['entry']:.2f} | {cand['trend']} 1H",
             lineup_path
         )
-
-        # Validate for trade
+        
         valid = decision in ("BUY","SELL") and conf >= MIN_CONFIDENCE
         if valid:
             if decision == "BUY" and cand["trend"] != "up": valid = False
@@ -631,64 +739,39 @@ def main():
             if not (trigger == "clean" or (trigger == "weak" and pattern in STRONG_PATTERNS)):
                 valid = False
         if not valid:
-            time.sleep(SLEEP_BETWEEN_CALLS)
-            continue
-
-        # Build SL/TP: structural (below/above zone, wider than noise)
-        entry = cand["entry"]
-        zone = cand["zone"]
-        if decision == "BUY":
-            raw_sl = zone - abs(zone) * SL_BUFFER_PCT
-            sl = raw_sl
-            # TP: next resistance OR 30 pips fallback, but allow wider
-            above = [r for r in cand["resistances"] if r > entry + 5 * PIP_VALUE]
-            if above:
-                tp = min(above)
-                tp = min(tp, entry + 100 * PIP_VALUE)  # cap $10
-            else:
-                tp = entry + 30 * PIP_VALUE
-        else:
-            raw_sl = zone + abs(zone) * SL_BUFFER_PCT
-            sl = raw_sl
-            below = [s for s in cand["supports"] if s < entry - 5 * PIP_VALUE]
-            if below:
-                tp = max(below)
-                tp = max(tp, entry - 100 * PIP_VALUE)
-            else:
-                tp = entry - 30 * PIP_VALUE
-
-        sl_pips = abs(entry - sl) / PIP_VALUE
-        tp_pips = abs(tp - entry) / PIP_VALUE
-        rr = tp_pips / sl_pips if sl_pips > 0 else 0
-
-        if rr < 1.0:
-            print(f"  skipped: R:R {rr:.2f} too low")
-            time.sleep(SLEEP_BETWEEN_CALLS)
-            continue
-
+            time.sleep(SLEEP_BETWEEN_CALLS); continue
+        
+        exits = compute_exits(decision, cand["entry"], cand["zone"], cand["rej_candle"],
+                              cand["sup_zones"], cand["res_zones"], STARTING_CAPITAL)
+        if exits is None:
+            print(f"  skipped: exits invalid (risk/range)")
+            time.sleep(SLEEP_BETWEEN_CALLS); continue
+        
+        sl, tp = exits["sl"], exits["tp"]
+        sl_pips, tp_pips, rr = exits["sl_pips"], exits["tp_pips"], exits["rr"]
+        
         trade_signals.append({
             "idx": idx+1, "ts": cand["ts"], "decision": decision,
-            "entry": entry, "sl": sl, "tp": tp,
-            "pattern": pattern, "conf": conf, "reason": reason,
+            "entry": cand["entry"], "sl": sl, "tp": tp,
+            "pattern": pattern, "conf": conf,
             "sl_pips": sl_pips, "tp_pips": tp_pips, "rr": rr
         })
-
-        # Send 15m trigger chart
+        
         chart_path = os.path.join(ARTIFACT_DIR, f"trade_{idx+1:02d}_{decision}.png")
         render_trade_chart(cand["m15_window"],
-                           {"decision": decision, "entry": entry, "sl": sl, "tp": tp},
+                           {"decision": decision, "entry": cand["entry"],
+                            "sl": sl, "tp": tp, "sl_pips": sl_pips, "tp_pips": tp_pips},
                            chart_path)
         tg_photo(
-            f"📊 *{SYMBOL} {decision}* — {pattern} (conf {conf})\n"
-            f"Entry {entry:.2f} | SL {sl:.2f} ({sl_pips:.0f}p) | TP {tp:.2f} ({tp_pips:.0f}p)\n"
-            f"RR {rr:.2f}",
+            f"📊 *{SYMBOL} {decision}* {pattern} conf={conf}\n"
+            f"Entry {cand['entry']:.2f} | SL {sl:.2f} ({sl_pips:.0f}p) | TP {tp:.2f} ({tp_pips:.0f}p) | RR {rr:.2f}",
             chart_path
         )
         time.sleep(SLEEP_BETWEEN_CALLS)
 
     print(f"\n=== AI DONE: {len(trade_signals)} valid signals, {ai_errors} errors ===")
 
-    # Simulate with dynamic $10/$50 mode
+    # Simulate dynamic mode
     equity = STARTING_CAPITAL
     peak = equity
     max_dd = 0.0
@@ -700,16 +783,6 @@ def main():
             trade_log.append({"outcome": "SKIP_LOW_EQUITY", "pnl": 0, "equity": equity})
             continue
         
-        # Margin check for L1
-        entry = sig["entry"]
-        margin_l1 = (entry * LOW_MODE_LOTS * CONTRACT_SIZE / LOT_SIZE * 0.01) / LEVERAGE if False else (entry * (0.03 * 100)) / LEVERAGE
-        # 0.03 lot = 3 oz, margin = 3 * entry / leverage
-        oz_l1 = 0.03 * 100  # 3 oz
-        margin_l1 = (entry * oz_l1) / LEVERAGE
-        if margin_l1 * 1.05 > equity:
-            trade_log.append({"outcome": "SKIP_MARGIN", "pnl": 0, "equity": equity})
-            continue
-        
         result = simulate_trade(sig, m5_list, equity)
         pnl = result["pnl"]
         mode = result["mode"]
@@ -717,26 +790,25 @@ def main():
         equity += pnl
         
         trade_log.append({
-            "outcome": "+".join(f"L{o['level']}:{o['outcome']}" for o in result["outcomes"]) or "NONE",
-            "pnl": pnl, "equity": equity, "mode": mode, "outcomes": result["outcomes"]
+            "outcome": "|".join(f"L{o['level']}:{o['outcome']}" for o in result["outcomes"]) or "NONE",
+            "pnl": pnl, "equity": equity, "mode": mode
         })
-        
         if equity > peak: peak = equity
         dd = (peak - equity) / peak * 100 if peak > 0 else 0
         if dd > max_dd: max_dd = dd
 
-    print(f"\n=== DYNAMIC MODE SIMULATION ($10 start, switches to $50+ mode) ===")
-    print(f"{'#':>3} {'Mode':>4} {'Outcome':<30} {'PnL':>8} {'Equity':>9}")
+    print(f"\n=== DYNAMIC MODE RESULTS ===")
+    print(f"{'#':>3} {'Mode':>5} {'Outcome':<25} {'PnL':>8} {'Equity':>9}")
     for i, t in enumerate(trade_log, 1):
-        print(f"{i:>3} {t.get('mode','-'):>4} {t.get('outcome',''):<30} ${t.get('pnl',0):>+7.2f} ${t.get('equity',0):>8.2f}")
+        print(f"{i:>3} {t.get('mode','-'):>5} {t.get('outcome',''):<25} ${t.get('pnl',0):>+7.2f} ${t.get('equity',0):>8.2f}")
 
-    print(f"\n=== FINAL RESULT ===")
+    print(f"\n=== FINAL ===")
     print(f"Starting: ${STARTING_CAPITAL:.2f}")
     print(f"Final equity: ${equity:.2f}")
-    print(f"Net return: {((equity - STARTING_CAPITAL)/STARTING_CAPITAL * 100):+.2f}%")
-    print(f"Max drawdown: {max_dd:.1f}%")
-    print(f"Trades taken: {len([t for t in trade_log if t.get('pnl', 0) != 0])}")
-    print(f"Modes used: low={modes.count('low')}, high={modes.count('high')}")
+    print(f"Return: {((equity - STARTING_CAPITAL)/STARTING_CAPITAL*100):+.2f}%")
+    print(f"Max DD: {max_dd:.1f}%")
+    print(f"Trades: {len([t for t in trade_log if t.get('pnl', 0) != 0])}")
+    print(f"Modes: low={modes.count('low')} high={modes.count('high')}")
 
 if __name__ == "__main__":
     main()

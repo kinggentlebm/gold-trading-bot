@@ -23,6 +23,7 @@ LEVERAGE = 2000.0
 STOP_OUT_LEVEL = 0.50
 MIN_EQUITY = 1.0
 
+# ZigZag (major pivots)
 ZZ_4H = 0.008
 ZZ_1H = 0.005
 ZONE_TOL_PCT = 0.006
@@ -30,6 +31,7 @@ ZONE_MIN_TOUCHES = 2
 MAX_ZONES = 2
 LABEL_KEEP = 4
 
+# Dynamic mode
 SWITCH_CAPITAL = 50.0
 LOW_LOTS = 0.03
 LOW_LOTS_FB = 0.02
@@ -38,19 +40,21 @@ HIGH_L2 = 0.03
 HIGH_L3 = 0.05
 LAYER_TP_BUFFER = 0.20
 
+# Risk
 PIP_VALUE = 0.10
-MIN_SL_PIPS = 8
-MAX_SL_PIPS = 25
+MIN_SL_PIPS = 15
+MAX_SL_PIPS = 40
 MIN_RR = 1.5
 MAX_RR = 3.0
 MAX_HOLD_MINUTES = 180
 MIN_CONFIDENCE = 70
 MAX_ZONE_DIST_PIPS = 15
-MAX_RISK_LOW = 0.60
+MAX_RISK_LOW = 0.55
 MAX_RISK_HIGH = 0.20
 
-MAX_CANDIDATES = 15
-SAMPLE_DAYS = 30
+# FIXED: real sample
+MAX_CANDIDATES = 30
+SAMPLE_DAYS = 90
 ENTRY_COOLDOWN_HOURS = 4
 SLEEP_BETWEEN_CALLS = 8
 REQUEST_TIMEOUT = 40
@@ -275,6 +279,28 @@ def detect_pattern(pivots, candles):
                     "touches": len(recent_h) + len(recent_l), "span": span}
     return None
 
+def pattern_direction(pat_name):
+    """King GBM rule: pattern → allowed trade direction.
+    Returns 'BUY', 'SELL', or None (breakout-dependent / skip)."""
+    if not pat_name: return None
+    name = pat_name.lower()
+    # Reversals with strict direction
+    if "double top" in name or "triple top" in name: return "SELL"
+    if "head and shoulders" in name and "inverse" not in name: return "SELL"
+    if "double bottom" in name or "triple bottom" in name: return "BUY"
+    if "inverse head" in name: return "BUY"
+    # Continuations / wedges with bias
+    if "ascending triangle" in name: return "BUY"
+    if "descending triangle" in name: return "SELL"
+    if "falling wedge" in name: return "BUY"
+    if "rising wedge" in name: return "SELL"
+    if "channel up" in name: return "BUY"
+    if "channel down" in name: return "SELL"
+    # Ambiguous / breakout-dependent
+    if "rectangle" in name: return None
+    if "symmetrical" in name: return None
+    return None
+
 def compute_atr(candles, n=14):
     if len(candles) < n + 1: return None
     trs = []
@@ -298,7 +324,6 @@ def draw_panel(ax, candles, title, pivots, pattern, sup_zones, res_zones):
         half = z * 0.003
         ax.axhspan(z - half, z + half, color="#26a69a", alpha=0.20)
         ax.axhline(z, color="#26a69a", linestyle="--", linewidth=1.0, alpha=0.7)
-    # Draw only detected pattern lines
     if pattern:
         x_end = n + 8
         if pattern.get("upper"):
@@ -313,7 +338,6 @@ def draw_panel(ax, candles, title, pivots, pattern, sup_zones, res_zones):
             ax.axhline(pattern["top"], color="red", linestyle="-", linewidth=1.4, alpha=0.9)
         if pattern.get("bottom"):
             ax.axhline(pattern["bottom"], color="green", linestyle="-", linewidth=1.4, alpha=0.9)
-    # Labels only for major pivots
     for idx, price, ptype, label in pivots:
         if not label: continue
         color = "yellow" if ptype == "H" else "cyan"
@@ -479,6 +503,7 @@ def parse_ai_json(text):
 def build_prompt(cand):
     pat_1h = cand["pattern_1h"]["name"] if cand.get("pattern_1h") else "none"
     pat_4h = cand["pattern_4h"]["name"] if cand.get("pattern_4h") else "none"
+    expected_dir = cand.get("expected_dir", "?")
     return f"""You are King GBM, a Gold SCALPER (15-30 pips, 2h max).
 
 Charts:
@@ -490,12 +515,14 @@ Setup:
 - Entry: {cand['entry']:.2f}
 - Touching 1H {cand['touched'][0]} @ {cand['zone']:.2f} (dist {cand['dist_pips']:.1f} pips)
 - 15m rejection candle at zone
+- Expected direction from pattern rule: {expected_dir}
 
 Rules:
-1. Confirm the detected pattern ({pat_1h} on 1H, {pat_4h} on 4H) is valid — does the price action actually match this pattern (not random lines)?
-2. Is the current price at the pattern boundary / key SNR box with rejection?
-3. Is 1H structure aligned (HH/HL for BUY, LH/LL for SELL)?
-4. If no valid pattern or unclear -> WAIT. Confidence 70+ for clear, 80+ for textbook.
+1. Confirm the detected 1H pattern ({pat_1h}) is valid on the chart, not random lines.
+2. Confirm the pattern-direction rule: Double/Triple Top, H&S → SELL. Double/Triple Bottom, Inverse H&S → BUY.
+3. Is the current price at the pattern boundary / key SNR box with rejection?
+4. Is 1H structure aligned (HH/HL for BUY, LH/LL for SELL)?
+5. If the pattern or direction is unclear → WAIT. Confidence 70+ for clear, 80+ for textbook.
 
 Return ONLY JSON:
 {{"decision":"BUY"|"SELL"|"WAIT","confidence":0-100,"pattern":"double_bottom"|"double_top"|"h_and_s"|"ih_and_s"|"trendline"|"rbs"|"sbr"|"triangle"|"wedge"|"flag"|"rectangle"|"channel"|"none","trigger_quality":"clean"|"weak"|"none","reason":"short"}}
@@ -526,7 +553,8 @@ def compute_exits(decision, entry, rej_candle, sup_zones, res_zones, equity, mod
     oz_opts = ([LOW_LOTS * CONTRACT_SIZE, LOW_LOTS_FB * CONTRACT_SIZE] if mode == "low" else [HIGH_L1 * CONTRACT_SIZE])
     oz_chosen = None
     for oz in oz_opts:
-        if sl_dist * oz <= equity * max_risk:
+        total_risk = (sl_dist + SPREAD_PER_OZ) * oz  # FIXED: include spread
+        if total_risk <= equity * max_risk:
             oz_chosen = oz; break
     if oz_chosen is None: return None
     if decision == "BUY":
@@ -600,9 +628,9 @@ def main():
     probe_providers()
     if not WORKING_PROVIDER:
         print("ERROR: no working AI model"); return
-    print(f"King GBM v8 | Pattern-only drawing + dynamic mode | ${STARTING_CAPITAL} | Bitget 2000x")
-    h4 = fetch_tradfi(SYMBOL, "4h", 500); h1 = fetch_tradfi(SYMBOL, "1h", 2500)
-    m15 = fetch_tradfi(SYMBOL, "15m", 6000); m5 = fetch_tradfi(SYMBOL, "5m", 15000)
+    print(f"King GBM v9 | Pattern-direction enforced | 90d sample | min SL 15p | ${STARTING_CAPITAL} | Bitget 2000x")
+    h4 = fetch_tradfi(SYMBOL, "4h", 1200); h1 = fetch_tradfi(SYMBOL, "1h", 5000)
+    m15 = fetch_tradfi(SYMBOL, "15m", 12000); m5 = fetch_tradfi(SYMBOL, "5m", 30000)
     print(f"Loaded 4H {len(h4)} | 1H {len(h1)} | 15m {len(m15)} | 5m {len(m5)}")
     m5_list = [(c["t"], c["o"], c["h"], c["l"], c["c"]) for c in m5]
     now_ts = h1[-1]["t"]; start_ts = now_ts - SAMPLE_DAYS * 86400
@@ -619,18 +647,24 @@ def main():
         trend = "up" if prev_close > sma20 else "down"
         info_1h = analyze_panel(h1_prior, ZZ_1H)
         pattern_1h = info_1h["pattern"]
+        if pattern_1h is None: continue
+        expected_dir = pattern_direction(pattern_1h["name"])
+        if expected_dir is None: continue  # ambiguous patterns skipped
+        # Enforce trend alignment with pattern direction
+        if expected_dir == "BUY" and trend != "up": continue
+        if expected_dir == "SELL" and trend != "down": continue
         sup_zones = info_1h["sup_zones"]; res_zones = info_1h["res_zones"]
-        if pattern_1h is None: continue  # must have a valid pattern on 1H
         hour_m5 = [c for c in m5 if c["t"] >= hour_ts and c["t"] < hour_ts + 3600]
         if not hour_m5: continue
         found = None
-        if trend == "up":
+        if expected_dir == "BUY":
             for c5 in hour_m5:
                 for z in sup_zones:
                     if abs(c5["c"] - z) / PIP_VALUE <= MAX_ZONE_DIST_PIPS and c5["l"] <= z * 1.003:
                         found = {"ts": c5["t"], "entry": c5["c"], "zone": z, "touched": ("support", z),
                                  "trend": trend, "sup_zones": sup_zones, "res_zones": res_zones,
-                                 "dist_pips": abs(c5["c"] - z) / PIP_VALUE, "pattern_1h": pattern_1h}
+                                 "dist_pips": abs(c5["c"] - z) / PIP_VALUE, "pattern_1h": pattern_1h,
+                                 "expected_dir": expected_dir}
                         break
                 if found: break
         else:
@@ -639,14 +673,14 @@ def main():
                     if abs(c5["c"] - z) / PIP_VALUE <= MAX_ZONE_DIST_PIPS and c5["h"] >= z * 0.997:
                         found = {"ts": c5["t"], "entry": c5["c"], "zone": z, "touched": ("resistance", z),
                                  "trend": trend, "sup_zones": sup_zones, "res_zones": res_zones,
-                                 "dist_pips": abs(c5["c"] - z) / PIP_VALUE, "pattern_1h": pattern_1h}
+                                 "dist_pips": abs(c5["c"] - z) / PIP_VALUE, "pattern_1h": pattern_1h,
+                                 "expected_dir": expected_dir}
                         break
                 if found: break
         if not found or is_news_window(found["ts"]): continue
         m15_prior = [c for c in m15 if c["t"] <= found["ts"]]
         if len(m15_prior) < 20: continue
-        direction = "BUY" if trend == "up" else "SELL"
-        rej = check_15m_rejection(m15_prior, found["zone"], direction)
+        rej = check_15m_rejection(m15_prior, found["zone"], expected_dir)
         if not rej: continue
         found["rej_candle"] = rej
         found["m15_window"] = m15_prior[-120:]
@@ -656,11 +690,11 @@ def main():
         found["pattern_4h"] = analyze_panel(m4h_prior, ZZ_4H)["pattern"]
         found["atr"] = compute_atr(m15_prior[-20:])
         candidates.append(found); last_cand_ts = found["ts"]
-        print(f"Candidate {len(candidates)}: {datetime.fromtimestamp(found['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {found['trend']} {found['touched'][0]}@{found['zone']:.2f} pattern1H={pattern_1h['name']}")
+        print(f"Candidate {len(candidates)}: {datetime.fromtimestamp(found['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {found['trend']} {found['touched'][0]}@{found['zone']:.2f} pattern1H={pattern_1h['name']} → {expected_dir}")
     print(f"\nFound {len(candidates)} candidates. Running AI + dynamic simulation...\n")
     equity = STARTING_CAPITAL; peak = equity; max_dd = 0.0; trade_log = []; ai_errors = 0
     for idx, cand in enumerate(candidates):
-        print(f"[{idx+1}/{len(candidates)}] eq=${equity:.2f} {cand['trend']} {cand['touched'][0]}@{cand['zone']:.2f} pattern={cand['pattern_1h']['name']}")
+        print(f"[{idx+1}/{len(candidates)}] eq=${equity:.2f} {cand['trend']} {cand['touched'][0]}@{cand['zone']:.2f} pattern={cand['pattern_1h']['name']} → {cand['expected_dir']}")
         lineup_png, _, _ = render_lineup(cand["m4h_window"], cand["m1h_window"], cand["ts"], cand["entry"])
         lineup_path = os.path.join(ARTIFACT_DIR, f"lineup_{idx+1:02d}.png")
         with open(lineup_path, "wb") as f: f.write(lineup_png)
@@ -674,11 +708,10 @@ def main():
         pattern = parsed.get("pattern", "none")
         trigger = parsed.get("trigger_quality", "none")
         print(f"  AI: {decision} conf={conf} pattern={pattern} trigger={trigger}")
-        tg_photo(f"#{idx+1} *{decision}* conf={conf} pattern1H={cand['pattern_1h']['name']}\nTouch @ {cand['entry']:.2f} | eq ${equity:.2f}", lineup_path)
+        tg_photo(f"#{idx+1} *{decision}* conf={conf}\nPattern1H={cand['pattern_1h']['name']} → expected {cand['expected_dir']}\nTouch @ {cand['entry']:.2f} | eq ${equity:.2f}", lineup_path)
         valid = decision in ("BUY","SELL") and conf >= MIN_CONFIDENCE
         if valid:
-            if decision == "BUY" and cand["trend"] != "up": valid = False
-            if decision == "SELL" and cand["trend"] != "down": valid = False
+            if decision != cand["expected_dir"]: valid = False  # FIXED: enforce pattern direction
         if valid:
             if trigger not in ("clean","weak"): valid = False
         if not valid:
@@ -696,7 +729,8 @@ def main():
         if dd > max_dd: max_dd = dd
         outcome_str = "|".join(f"L{o['level']}:{o['outcome']}" for o in result["outcomes"]) or "NONE"
         trade_log.append({"idx": idx+1, "mode": mode, "outcome": outcome_str, "pnl": pnl, "equity": equity,
-                          "sl_pips": exits["sl_pips"], "tp_pips": exits["tp_pips"], "rr": exits["rr"], "oz": exits["oz"]})
+                          "sl_pips": exits["sl_pips"], "tp_pips": exits["tp_pips"], "rr": exits["rr"], "oz": exits["oz"],
+                          "pattern": cand["pattern_1h"]["name"]})
         chart_path = os.path.join(ARTIFACT_DIR, f"trade_{idx+1:02d}_{decision}.png")
         render_trade_chart(cand["m15_window"],
                            {"decision": decision, "entry": cand["entry"], "sl": exits["sl"], "tp": exits["tp"],
@@ -704,9 +738,9 @@ def main():
         tg_photo(f"📊 *{SYMBOL} {decision}* {cand['pattern_1h']['name']} conf={conf}\nEntry {cand['entry']:.2f} | SL {exits['sl']:.2f} ({exits['sl_pips']:.0f}p) | TP {exits['tp']:.2f} ({exits['tp_pips']:.0f}p) | RR {exits['rr']:.2f}\nSize {exits['oz']:.0f} oz | {outcome_str} | PnL ${pnl:+.2f} | Eq ${equity:.2f}", chart_path)
         time.sleep(SLEEP_BETWEEN_CALLS)
     print("\n=== DYNAMIC MODE TRADE LOG ===")
-    print(f"{'#':>3} {'Mode':>4} {'Outcome':<20} {'SLp':>4} {'TPp':>4} {'RR':>5} {'Oz':>3} {'PnL':>8} {'Eq':>8}")
+    print(f"{'#':>3} {'Mode':>4} {'Pattern':<24} {'Outcome':<20} {'SLp':>4} {'TPp':>4} {'RR':>5} {'Oz':>3} {'PnL':>8} {'Eq':>8}")
     for t in trade_log:
-        print(f"{t['idx']:>3} {t['mode']:>4} {t['outcome']:<20} {t['sl_pips']:>4.0f} {t['tp_pips']:>4.0f} {t['rr']:>5.2f} {t['oz']:>3.0f} ${t['pnl']:>+7.2f} ${t['equity']:>7.2f}")
+        print(f"{t['idx']:>3} {t['mode']:>4} {t['pattern']:<24} {t['outcome']:<20} {t['sl_pips']:>4.0f} {t['tp_pips']:>4.0f} {t['rr']:>5.2f} {t['oz']:>3.0f} ${t['pnl']:>+7.2f} ${t['equity']:>7.2f}")
     print("\n=== FINAL ===")
     print(f"AI errors: {ai_errors}")
     print(f"Starting: ${STARTING_CAPITAL:.2f}")

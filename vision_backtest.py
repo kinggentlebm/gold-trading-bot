@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-King GBM Gold Scalper Bot — v10.2
-- Fixed Gate TradFi fetch (kline_type + end_time, proper pagination)
-- Fixed timestamp parsing (row['t'] is string in seconds)
-- Fixed Groq/Gemini model lists with startup probe
-- Fixed news blackout (real NFP/FOMC date lists, not every Fri/Wed)
-- Fixed high-mode layer PnL for unactivated layers
-- Keeps AI-first two-pass pipeline (raw → AI pattern+lines → draw → adversarial audit → trade)
+King GBM Gold Scalper Bot — v10.3
+- Gate TradFi fetch (kline_type + end_time)
+- SNR-touch candidate selection (not random timestamps)
+- AI-first two-pass pipeline: RAW → AI pattern/lines → DRAW → adversarial audit → TRADE
+- Gemini first, Groq fallback
+- Real NFP/FOMC news blackout
+- Adaptive sizing ($10 low mode 2oz→1oz, $50+ 3/3/5 layers)
 """
 import os, sys, json, time, io, re, base64, traceback
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 import requests
 import matplotlib
@@ -26,7 +26,6 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 TG_TOKEN = os.getenv("TG_TOKEN", "")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
 
-# Working vision model lists (probe picks the first that responds)
 GROQ_MODELS = [
     os.getenv("GROQ_MODEL") or "",
     "qwen/qwen3.8-27b",
@@ -39,12 +38,12 @@ GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash"
 
 START_EQUITY   = 10.0
 SPREAD         = 0.27
-MAX_CANDIDATES = 5
+MAX_CANDIDATES = 15
 SAMPLE_DAYS    = 30
 PIP            = 0.10
 MIN_SL_PIPS    = 15.0
 NEWS_HALF_S    = 1800
-MAX_HOLD_BARS  = 300     # ~75h of 15m bars
+MAX_HOLD_BARS  = 300
 
 NFP_DATES = ["2024-09-06","2024-10-04","2024-11-01","2024-12-06",
              "2025-01-03","2025-02-07","2025-03-07","2025-04-04",
@@ -72,7 +71,6 @@ def _parse_gate_rows(rows):
                 l  = row.get("l") or row.get("low")
                 c  = row.get("c") or row.get("close")
             t_int = int(float(t))
-            # Gate returns seconds; if ms, divide
             if t_int > 1e10:
                 t_int = t_int // 1000
             dt = datetime.fromtimestamp(t_int, tz=timezone.utc)
@@ -84,20 +82,16 @@ def _parse_gate_rows(rows):
     return out
 
 def fetch_klines(interval, limit=500, end_time=None):
-    """Gate TradFi klines: kline_type + limit + optional end_time (seconds)."""
     params = {"kline_type": interval, "limit": min(500, limit)}
     if end_time is not None:
         params["end_time"] = int(end_time)
-    r = requests.get(
-        f"{GATE_BASE}/tradfi/symbols/{SYMBOL}/klines",
-        params=params, timeout=30,
-    )
+    r = requests.get(f"{GATE_BASE}/tradfi/symbols/{SYMBOL}/klines",
+                     params=params, timeout=30)
     r.raise_for_status()
     rows = r.json().get("data", {}).get("list", [])
     return _parse_gate_rows(rows)
 
 def fetch_klines_paginated(interval, start_ts, end_ts, max_bars=4000):
-    """Page backwards with end_time until we cover start_ts or hit max_bars."""
     all_bars = []
     end_time = int(end_ts)
     while len(all_bars) < max_bars and end_time > start_ts:
@@ -247,8 +241,7 @@ def _probe_groq():
                                        "Content-Type": "application/json"},
                               json={"model": m,
                                     "messages": [{"role": "user", "content": "Reply OK"}],
-                                    "max_tokens": 5},
-                              timeout=30)
+                                    "max_tokens": 5}, timeout=30)
             if r.status_code == 200:
                 WORKING_GROQ = m
                 log(f"✅ Groq model: {m}")
@@ -274,6 +267,29 @@ def _probe_gemini():
                 log(f"❌ Gemini probe {m}: HTTP {r.status_code}")
         except Exception as e:
             log(f"❌ Gemini probe {m}: {e}")
+
+def call_gemini(image_b64, text, max_retries=3):
+    if not GEMINI_API_KEY or not WORKING_GEMINI: raise RuntimeError("no working Gemini")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{WORKING_GEMINI}:generateContent?key={GEMINI_API_KEY}"
+    payload = {
+        "contents": [{"parts": [
+            {"text": text},
+            {"inline_data": {"mime_type": "image/png", "data": image_b64}}
+        ]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.05}
+    }
+    last_err = None
+    for attempt in range(max_retries):
+        try:
+            r = requests.post(url, json=payload, timeout=90)
+            if r.status_code == 429:
+                wait = 5 * (2 ** attempt)
+                log(f"  Gemini 429, sleep {wait}s"); time.sleep(wait); continue
+            r.raise_for_status()
+            return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        except Exception as e:
+            last_err = e; time.sleep(2)
+    raise RuntimeError(f"Gemini failed: {last_err}")
 
 def call_groq(image_b64, text, max_retries=3):
     if not GROQ_API_KEY or not WORKING_GROQ: raise RuntimeError("no working Groq")
@@ -301,42 +317,20 @@ def call_groq(image_b64, text, max_retries=3):
             last_err = e; time.sleep(2)
     raise RuntimeError(f"Groq failed: {last_err}")
 
-def call_gemini(image_b64, text, max_retries=3):
-    if not GEMINI_API_KEY or not WORKING_GEMINI: raise RuntimeError("no working Gemini")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{WORKING_GEMINI}:generateContent?key={GEMINI_API_KEY}"
-    payload = {
-        "contents": [{"parts": [
-            {"text": text},
-            {"inline_data": {"mime_type": "image/png", "data": image_b64}}
-        ]}],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.05}
-    }
-    last_err = None
-    for attempt in range(max_retries):
-        try:
-            r = requests.post(url, json=payload, timeout=90)
-            if r.status_code == 429:
-                wait = 5 * (2 ** attempt)
-                log(f"  Gemini 429, sleep {wait}s"); time.sleep(wait); continue
-            r.raise_for_status()
-            return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        except Exception as e:
-            last_err = e; time.sleep(2)
-    raise RuntimeError(f"Gemini failed: {last_err}")
-
 def ai_call(image_b64, text):
-    if WORKING_GROQ:
-        try:
-            out = call_groq(image_b64, text)
-            if out: return out, f"groq:{WORKING_GROQ}"
-        except Exception as e:
-            log(f"  Groq err: {e}")
+    # Gemini first (more reliable in earlier runs), Groq fallback
     if WORKING_GEMINI:
         try:
             out = call_gemini(image_b64, text)
             if out: return out, f"gemini:{WORKING_GEMINI}"
         except Exception as e:
             log(f"  Gemini err: {e}")
+    if WORKING_GROQ:
+        try:
+            out = call_groq(image_b64, text)
+            if out: return out, f"groq:{WORKING_GROQ}"
+        except Exception as e:
+            log(f"  Groq err: {e}")
     return None, None
 
 def extract_json(text):
@@ -624,15 +618,57 @@ def tg_send_msg(text):
     except Exception as e:
         log(f"  TG msg err: {e}")
 
-# ---------------- CANDIDATES ----------------
-def pick_candidates(bars_15m, n):
-    total = len(bars_15m)
-    if total < 300 or n <= 0: return []
-    start_idx, end_idx = 96, total - 200
-    if end_idx <= start_idx:
-        return [bars_15m[start_idx]["time"]]
-    step = (end_idx - start_idx) // max(1, n)
-    return [bars_15m[start_idx + i * step]["time"] for i in range(n)]
+# ---------------- CANDIDATES (SNR-touch based) ----------------
+def pick_candidates(bars_1h, bars_15m, n):
+    """Pick candidate timestamps where 15m price touches a recent 1H swing level."""
+    if len(bars_1h) < 60 or len(bars_15m) < 200:
+        return []
+
+    # 1H swing pivots (3-bar)
+    pivots = []
+    for i in range(3, len(bars_1h) - 3):
+        win_h = [b["high"] for b in bars_1h[i-3:i+4]]
+        win_l = [b["low"]  for b in bars_1h[i-3:i+4]]
+        if bars_1h[i]["high"] == max(win_h):
+            pivots.append(("H", bars_1h[i]["high"], bars_1h[i]["time"]))
+        if bars_1h[i]["low"] == min(win_l):
+            pivots.append(("L", bars_1h[i]["low"], bars_1h[i]["time"]))
+
+    # Cluster pivots within 0.5% into SNR levels (2+ touches)
+    cutoff = bars_15m[-1]["time"] - timedelta(days=SAMPLE_DAYS)
+    recent = [p for p in pivots if p[2] >= cutoff]
+    clusters = []
+    for ptype, price, ts in recent:
+        found = False
+        for c in clusters:
+            if c["type"] == ptype and abs(c["price"] - price) / price < 0.005:
+                c["touches"] += 1
+                found = True
+                break
+        if not found:
+            clusters.append({"type": ptype, "price": price, "touches": 1})
+    snr = [c for c in clusters if c["touches"] >= 2]
+    if not snr:
+        # fallback: recent major swings (single touch allowed)
+        snr = [{"price": p[1], "type": p[0], "touches": 1} for p in recent[-20:]]
+
+    # 15m bars where price touches any SNR level (within $1.50 ~ 15 pips)
+    cand = []
+    for b in bars_15m:
+        if b["time"] < cutoff: continue
+        for lvl in snr:
+            if abs(b["high"] - lvl["price"]) <= 1.5 or abs(b["low"] - lvl["price"]) <= 1.5:
+                cand.append(b["time"])
+                break
+
+    # Dedupe within 4 hours
+    dedup = []
+    for ts in cand:
+        if not dedup or (ts - dedup[-1]).total_seconds() >= 4 * 3600:
+            dedup.append(ts)
+
+    log(f"  SNR levels: {len(snr)} | 15m touches: {len(cand)} | dedup: {len(dedup)}")
+    return dedup[:n]
 
 def slice_before(bars, end_time, count):
     f = [b for b in bars if b["time"] <= end_time]
@@ -644,7 +680,7 @@ def slice_after(bars, after_time, count):
 
 # ---------------- MAIN ----------------
 def main():
-    log("=== King GBM v10.2 ===")
+    log("=== King GBM v10.3 ===")
     log(f"Start equity: ${START_EQUITY}")
 
     if not GROQ_API_KEY and not GEMINI_API_KEY:
@@ -652,7 +688,7 @@ def main():
     _probe_groq()
     _probe_gemini()
     if not WORKING_GROQ and not WORKING_GEMINI:
-        log("FATAL: no working AI model"); tg_send_msg("v10.2: no working AI model"); return
+        log("FATAL: no working AI model"); tg_send_msg("v10.3: no working AI model"); return
 
     log("Fetching 4H...")
     bars_4h = fetch_klines("4h", limit=200);   log(f"  {len(bars_4h)} bars")
@@ -666,9 +702,9 @@ def main():
         f"({bars_15m[0]['time'] if bars_15m else '?'} → {bars_15m[-1]['time'] if bars_15m else '?'})")
 
     if not bars_4h or not bars_1h or not bars_15m:
-        log("Insufficient data"); tg_send_msg("v10.2: insufficient data"); return
+        log("Insufficient data"); tg_send_msg("v10.3: insufficient data"); return
 
-    candidates = pick_candidates(bars_15m, MAX_CANDIDATES)
+    candidates = pick_candidates(bars_1h, bars_15m, MAX_CANDIDATES)
     log(f"Candidates: {len(candidates)}")
 
     equity = START_EQUITY
@@ -797,7 +833,7 @@ def main():
         time.sleep(1.5)
 
     log("\n=== FINAL REPORT ===")
-    lines = ["*King GBM v10.2 — Test Run*",
+    lines = ["*King GBM v10.3 — Test Run*",
              f"Start: ${START_EQUITY:.2f}  →  End: ${equity:.2f}",
              f"Trades: {len(results)}"]
     if results:
@@ -819,5 +855,5 @@ if __name__ == "__main__":
     except Exception as e:
         log(f"FATAL: {e}")
         log(traceback.format_exc())
-        tg_send_msg(f"v10.2 fatal: {e}")
+        tg_send_msg(f"v10.3 fatal: {e}")
         sys.exit(1)

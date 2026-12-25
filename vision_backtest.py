@@ -1,632 +1,753 @@
-import os, json, time, base64, io, re
+#!/usr/bin/env python3
+"""
+King GBM Gold Scalper Bot — v10 (AI-first two-pass pipeline)
+
+PASS 1: raw 4H + 1H chart + class rules → AI returns pattern, trendlines
+        (timestamp+price endpoints), SNR zones. If "none" → skip.
+DRAW:   code draws ONLY the AI's lines/zones (no heuristics).
+PASS 2: marked-up chart back to AI — adversarial audit, then decision
+        (BUY/SELL/WAIT, confidence, entry/SL/TP).
+VALIDATE: pattern→direction, 1H trend, 15m rejection wick, risk cap,
+          min 15-pip SL, RR 1.5–3, news blackout, no lockout.
+TRADE:  simulate with dynamic mode (<$50 low / ≥$50 high), send charts
+        to Telegram, log final table.
+"""
+import os, sys, json, time, io, re, base64, math, traceback
+from datetime import datetime, timezone
+from typing import Optional
+
 import requests
-import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from datetime import datetime, timezone
+from matplotlib.patches import Rectangle
 
-SYMBOL = os.environ.get("SYMBOL", "XAUUSD")
-REST = "https://api.gateio.ws/api/v4"
+# ---------------- CONFIG ----------------
+GATE_BASE = "https://api.gateio.ws/api/v4"
+SYMBOL = "XAUUSD"
 
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-GROQ_MODEL_SECRET = os.environ.get("GROQ_MODEL", "")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-TG_TOKEN = os.environ.get("TG_TOKEN", "")
-TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
-STARTING_CAPITAL = float(os.environ.get("STARTING_CAPITAL", "10.0"))
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL   = os.getenv("GROQ_MODEL", "qwen/qwen3-vl-27b-instruct")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
+TG_TOKEN   = os.getenv("TG_TOKEN", "")
+TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
 
-# ===== BITGET XAUUSD.s SPECS =====
-CONTRACT_SIZE = 100.0
-LOT_SIZE = 0.01
-SPREAD_PER_OZ = 0.27
-LEVERAGE = 2000.0
-STOP_OUT_LEVEL = 0.50
-MIN_EQUITY = 1.0
+START_EQUITY   = 10.0
+SPREAD         = 0.27      # USD/oz round-trip
+MAX_CANDIDATES = 5
+SAMPLE_DAYS    = 30
+PIP            = 0.10      # 1 pip = $0.10/oz on XAUUSD
+MIN_SL_PIPS    = 15.0
+NEWS_HALF_S    = 1800      # ±30 min
 
-# ===== DYNAMIC MODE =====
-SWITCH_CAPITAL = 50.0
-LOW_OPTIONS = [0.03, 0.02, 0.01]   # try 3, fallback 2, fallback 1 oz-equivalent lots (3/2/1 oz)
-HIGH_L1 = 0.03
-HIGH_L2 = 0.03
-HIGH_L3 = 0.05
-LAYER_TP_BUFFER = 0.20
+def log(*a):
+    print(*a, flush=True)
 
-# ===== RISK / PIP =====
-PIP_VALUE = 0.10
-MIN_SL_PIPS = 15
-MAX_SL_PIPS = 60
-MIN_RR = 1.5
-MAX_RR = 3.0
-MAX_HOLD_MINUTES = 180
-MIN_CONFIDENCE = 70
-MAX_RISK_LOW = 0.38
-MAX_RISK_HIGH = 0.20
+# ---------------- HTTP ----------------
+def _parse_gate_rows(rows):
+    out = []
+    for row in rows:
+        try:
+            if isinstance(row, list):
+                t, o, h, l, c = row[0], float(row[1]), float(row[2]), float(row[3]), float(row[4])
+            else:
+                t  = row.get("t") or row.get("time")
+                o  = float(row.get("o") or row.get("open"))
+                h  = float(row.get("h") or row.get("high"))
+                l  = float(row.get("l") or row.get("low"))
+                c  = float(row.get("c") or row.get("close"))
+            dt = datetime.fromtimestamp(t / 1000.0 if t > 1e10 else t, tz=timezone.utc)
+            out.append({"time": dt, "open": o, "high": h, "low": l, "close": c})
+        except Exception:
+            continue
+    out.sort(key=lambda b: b["time"])
+    return out
 
-# ===== SAMPLE (small first test for speed) =====
-MAX_CANDIDATES = 6
-SAMPLE_DAYS = 30
-ENTRY_COOLDOWN_HOURS = 6
-SLEEP_BETWEEN_CALLS = 8
-REQUEST_TIMEOUT = 45
-MAX_RETRIES = 2
-RETRY_SLEEP = 15
+def fetch_klines(interval, limit=1000, from_ts=None, to_ts=None):
+    params = {"interval": interval, "limit": limit}
+    if from_ts is not None: params["from"] = int(from_ts)
+    if to_ts   is not None: params["to"]   = int(to_ts)
+    r = requests.get(f"{GATE_BASE}/tradfi/symbols/{SYMBOL}/klines", params=params, timeout=30)
+    r.raise_for_status()
+    return _parse_gate_rows(r.json())
 
-ARTIFACT_DIR = "artifacts"
-os.makedirs(ARTIFACT_DIR, exist_ok=True)
+def fetch_klines_paginated(interval, start_ts, end_ts, max_bars=4000):
+    all_bars = []
+    try:
+        cursor = int(start_ts)
+        while cursor < end_ts and len(all_bars) < max_bars:
+            chunk = fetch_klines(interval, limit=1000, from_ts=cursor, to_ts=end_ts)
+            if not chunk: break
+            all_bars.extend(chunk)
+            last = int(chunk[-1]["time"].timestamp())
+            if last <= cursor: break
+            cursor = last + 1
+    except Exception as e:
+        log(f"  paginated fetch err: {e}")
+    if len(all_bars) < 20:
+        try:
+            all_bars = fetch_klines(interval, limit=1000)
+        except Exception as e:
+            log(f"  simple fetch err: {e}")
+    seen = {}
+    for b in all_bars: seen[b["time"]] = b
+    return sorted(seen.values(), key=lambda b: b["time"])[-max_bars:]
 
-NFP_DATES = ["2024-09-06","2024-10-04","2024-11-01","2024-12-06",
-             "2025-01-03","2025-02-07","2025-03-07","2025-04-04",
-             "2025-05-02","2025-06-06","2025-07-04","2025-08-01",
-             "2025-09-05","2025-10-03","2025-11-07","2025-12-05"]
-FOMC_DATES = ["2024-01-31","2024-03-20","2024-05-01","2024-06-12",
-              "2024-07-31","2024-09-18","2024-11-07","2024-12-18",
-              "2025-01-29","2025-03-19","2025-05-07","2025-06-18",
-              "2025-07-30","2025-09-17","2025-10-29","2025-12-10"]
-BLACKOUT_SECONDS = 30 * 60
+# ---------------- CHART ----------------
+def _draw_ohlc(ax, bars, label):
+    if not bars:
+        ax.set_title(f"{label} — no data")
+        return
+    for i, b in enumerate(bars):
+        color = "#26a69a" if b["close"] >= b["open"] else "#ef5350"
+        ax.plot([i, i], [b["low"], b["high"]], color=color, linewidth=0.6)
+        body_lo, body_hi = min(b["open"], b["close"]), max(b["open"], b["close"])
+        ax.add_patch(Rectangle((i - 0.35, body_lo), 0.7, max(body_hi - body_lo, 0.0001),
+                               facecolor=color, edgecolor=color, linewidth=0.5))
+    n = len(bars)
+    ax.set_xlim(-1, n)
+    step = max(1, n // 8)
+    ticks = list(range(0, n, step))
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([bars[i]["time"].strftime("%m-%d %H:%M") for i in ticks],
+                       rotation=30, fontsize=7)
+    ymin = min(b["low"] for b in bars); ymax = max(b["high"] for b in bars)
+    pad = (ymax - ymin) * 0.03 or 0.5
+    ax.set_ylim(ymin - pad, ymax + pad)
+    ax.set_ylabel("USD/oz", fontsize=8)
+    ax.set_title(label, fontsize=9, loc="left")
+    ax.grid(True, alpha=0.25, linestyle="--", linewidth=0.4)
 
-def _build_blackout():
-    s = set()
-    for d in NFP_DATES:
-        dt = datetime.strptime(d, "%Y-%m-%d").replace(hour=13, minute=30, tzinfo=timezone.utc)
-        s.add(int(dt.timestamp()))
-    for d in FOMC_DATES:
-        dt = datetime.strptime(d, "%Y-%m-%d").replace(hour=19, minute=0, tzinfo=timezone.utc)
-        s.add(int(dt.timestamp()))
-    return s
+def _parse_ts(s):
+    if s is None: return None
+    if isinstance(s, (int, float)):
+        return datetime.fromtimestamp(float(s) / (1000 if s > 1e10 else 1), tz=timezone.utc)
+    s = str(s).strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt = datetime.strptime(s, fmt)
+            if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
+            return dt
+        except Exception:
+            continue
+    return None
 
-_BLACKOUT = _build_blackout()
+def _find_idx(bars, ts):
+    if ts is None or not bars: return None
+    best_i, best_d = None, None
+    for i, b in enumerate(bars):
+        d = abs((b["time"] - ts).total_seconds())
+        if best_d is None or d < best_d:
+            best_d, best_i = d, i
+    return best_i
 
-def is_news_window(ts):
-    return any(abs(ts - e) <= BLACKOUT_SECONDS for e in _BLACKOUT)
+def _draw_markup(ax, bars, markup, panel):
+    if not bars: return
+    for tl in (markup.get("trendlines") or []):
+        if tl.get("panel") and tl["panel"].lower() != panel: continue
+        p1, p2 = tl.get("p1"), tl.get("p2")
+        if not p1 or not p2: continue
+        i1 = _find_idx(bars, _parse_ts(p1.get("t")))
+        i2 = _find_idx(bars, _parse_ts(p2.get("t")))
+        if i1 is None or i2 is None: continue
+        y1, y2 = p1.get("p"), p2.get("p")
+        if y1 is None or y2 is None: continue
+        ax.plot([i1, i2], [y1, y2], color="#1e88e5", linewidth=1.6, alpha=0.9)
+        if tl.get("label"):
+            ax.text((i1 + i2) / 2, (y1 + y2) / 2, tl["label"], color="#1e88e5",
+                    fontsize=7, bbox=dict(boxstyle="round,pad=0.2", fc="white",
+                                          ec="#1e88e5", alpha=0.75))
+    for z in (markup.get("snr") or []):
+        if z.get("panel") and z["panel"].lower() != panel: continue
+        lo, hi = z.get("price_lo"), z.get("price_hi")
+        if lo is None or hi is None: continue
+        if lo > hi: lo, hi = hi, lo
+        x0 = _find_idx(bars, _parse_ts(z.get("t_from"))) if z.get("t_from") else 0
+        x1 = _find_idx(bars, _parse_ts(z.get("t_to")))   if z.get("t_to")   else len(bars) - 1
+        if x0 is None or x1 is None: continue
+        if x0 > x1: x0, x1 = x1, x0
+        color = "#66bb6a" if "support" in str(z.get("type", "")).lower() else "#ef5350"
+        ax.add_patch(Rectangle((x0, lo), max(1, x1 - x0), hi - lo, facecolor=color,
+                               edgecolor=color, alpha=0.18, linewidth=0.8))
 
-def tg(msg):
+def _draw_trade_lines(ax, trade):
+    if not trade: return
+    for key, color, lbl in [("entry", "#2196f3", "E"), ("sl", "#ef5350", "SL"), ("tp", "#66bb6a", "TP")]:
+        v = trade.get(key)
+        if v is None: continue
+        ax.axhline(v, color=color, linewidth=1.2, linestyle="--", alpha=0.85)
+        xlim = ax.get_xlim()
+        x_pos = xlim[0] + (xlim[1] - xlim[0]) * 0.02
+        ax.text(x_pos, v, f"{lbl} {v:.2f}", color=color, fontsize=8,
+                bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=color, alpha=0.85))
+
+def render_chart(bars_4h, bars_1h, markup=None, trade=None, title="XAUUSD", out_path="/tmp/chart.png"):
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(13, 10),
+                                   gridspec_kw={"height_ratios": [1, 1]})
+    _draw_ohlc(ax1, bars_4h, "4H")
+    _draw_ohlc(ax2, bars_1h, "1H")
+    if markup:
+        _draw_markup(ax1, bars_4h, markup, "4h")
+        _draw_markup(ax2, bars_1h, markup, "1h")
+    if trade:
+        _draw_trade_lines(ax1, trade)
+        _draw_trade_lines(ax2, trade)
+    fig.suptitle(title, fontsize=11)
+    fig.tight_layout(rect=[0, 0, 1, 0.97])
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
+    plt.close(fig)
+    with open(out_path, "wb") as f:
+        f.write(buf.getvalue())
+    return out_path
+
+def img_to_b64(path):
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode()
+
+# ---------------- AI CLIENTS ----------------
+def call_groq(image_b64, text, max_retries=3):
+    if not GROQ_API_KEY: raise RuntimeError("GROQ_API_KEY missing")
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}}
+        ]}],
+        "temperature": 0.05,
+        "max_tokens": 2000,
+        "response_format": {"type": "json_object"},
+    }
+    last_err = None
+    for attempt in range(max_retries):
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=90)
+            if r.status_code == 429:
+                wait = 4 * (2 ** attempt)
+                log(f"  Groq 429, sleep {wait}s")
+                time.sleep(wait); continue
+            r.raise_for_status()
+            return r.json()["choices"][0]["message"]["content"]
+        except Exception as e:
+            last_err = e; time.sleep(2)
+    raise RuntimeError(f"Groq failed: {last_err}")
+
+def call_gemini(image_b64, text, max_retries=3):
+    if not GEMINI_API_KEY: raise RuntimeError("GEMINI_API_KEY missing")
+    last_err = None
+    for model in GEMINI_MODELS:
+        url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+               f"{model}:generateContent?key={GEMINI_API_KEY}")
+        payload = {
+            "contents": [{"parts": [
+                {"text": text},
+                {"inline_data": {"mime_type": "image/png", "data": image_b64}}
+            ]}],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.05}
+        }
+        for attempt in range(max_retries):
+            try:
+                r = requests.post(url, json=payload, timeout=90)
+                if r.status_code == 429:
+                    wait = 5 * (2 ** attempt)
+                    log(f"  Gemini 429 on {model}, sleep {wait}s")
+                    time.sleep(wait); continue
+                r.raise_for_status()
+                return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            except Exception as e:
+                last_err = e; time.sleep(2)
+    raise RuntimeError(f"Gemini failed: {last_err}")
+
+def ai_call(image_b64, text):
+    try:
+        out = call_groq(image_b64, text)
+        if out: return out, "groq"
+    except Exception as e:
+        log(f"  Groq error: {e}")
+    try:
+        out = call_gemini(image_b64, text)
+        if out: return out, "gemini"
+    except Exception as e:
+        log(f"  Gemini error: {e}")
+    return None, None
+
+def extract_json(text):
+    if not text: return None
+    t = text.strip()
+    t = re.sub(r"^```(?:json)?\s*", "", t)
+    t = re.sub(r"\s*```$", "", t)
+    try: return json.loads(t)
+    except Exception: pass
+    i, j = t.find("{"), t.rfind("}")
+    if i >= 0 and j > i:
+        try: return json.loads(t[i:j+1])
+        except Exception: pass
+    return None
+
+# ---------------- PROMPTS ----------------
+PASS1_PROMPT = """You are King, a professional XAUUSD scalper teacher.
+
+Chart: TOP panel = 4H, BOTTOM panel = 1H. X axis = time (UTC). Y axis = price (USD/oz).
+
+Read RAW price action only. Identify structure, textbook pattern, key SNR zones,
+and trendlines with EXACT endpoints.
+
+Rules:
+- Only name a pattern if it is TEXTBOOK (clear swing points, clean geometry).
+- Trendline endpoints MUST be at real swing points visible in the data.
+- SNR zones: 2+ rejection touches. Give lo/hi around the zone.
+- If nothing textbook, set pattern to "none".
+
+Return STRICT JSON only:
+{
+  "pattern": "none or pattern name",
+  "pattern_bias": "BUY or SELL or NONE",
+  "trend_4h": "UP or DOWN or RANGE",
+  "trend_1h": "UP or DOWN or RANGE",
+  "trendlines": [
+    {"label": "descending resistance", "panel": "4h",
+     "p1": {"t": "2024-01-01T00:00:00Z", "p": 2050.0},
+     "p2": {"t": "2024-01-15T00:00:00Z", "p": 2030.0}}
+  ],
+  "snr": [
+    {"type": "resistance", "price_lo": 2045.0, "price_hi": 2050.0,
+     "t_from": "2024-01-05T00:00:00Z", "t_to": "2024-01-20T00:00:00Z",
+     "panel": "4h"}
+  ],
+  "notes": "short"
+}
+"""
+
+PASS2_PROMPT = """You are auditing a markup on this XAUUSD chart pair (TOP 4H, BOTTOM 1H).
+Blue lines = trendlines. Green box = support. Red box = resistance.
+
+Be RUTHLESS. Approve only if truly textbook.
+
+1. Does every drawn trendline sit on REAL swing points? Did any candle BODY break it?
+2. Is the pattern textbook, or forced?
+3. Do SNR zones sit on 2+ rejection touches?
+4. Does proposed direction align with 1H and 4H trend?
+5. Any red flags?
+
+Pattern → direction (ENFORCED):
+- Double/Triple Top and Head & Shoulders = SELL only
+- Double/Triple Bottom and Inverse H&S = BUY only
+
+If confident < 70, decision MUST be "WAIT".
+If pattern contradicts direction, decision MUST be "WAIT".
+
+Return STRICT JSON only:
+{
+  "drawing_correct": true,
+  "pattern_textbook": true,
+  "bias_aligned": true,
+  "decision": "BUY or SELL or WAIT",
+  "confidence": 0,
+  "pattern": "name or none",
+  "entry": 0.0,
+  "sl": 0.0,
+  "tp": 0.0,
+  "trigger_quality": "A or B or C",
+  "reasons": "short"
+}
+"""
+
+# ---------------- VALIDATION ----------------
+PATTERN_BIAS = {
+    "double top": "SELL", "triple top": "SELL",
+    "head & shoulders": "SELL", "head and shoulders": "SELL", "h&s": "SELL",
+    "double bottom": "BUY", "triple bottom": "BUY",
+    "inverse h&s": "BUY", "inverse head": "BUY",
+}
+
+def pattern_bias(pattern):
+    if not pattern: return None
+    p = pattern.lower()
+    for k, v in PATTERN_BIAS.items():
+        if k in p: return v
+    return None
+
+def check_pattern_direction(pattern, decision):
+    b = pattern_bias(pattern)
+    return True if b is None else (b == decision)
+
+def check_news_blackout(dt):
+    if dt is None: return False, None
+    if dt.weekday() == 4:
+        t0 = dt.replace(hour=13, minute=30, second=0, microsecond=0)
+        if abs((dt - t0).total_seconds()) <= NEWS_HALF_S: return True, "NFP"
+    if dt.weekday() == 2:
+        t0 = dt.replace(hour=19, minute=0, second=0, microsecond=0)
+        if abs((dt - t0).total_seconds()) <= NEWS_HALF_S: return True, "FOMC"
+    return False, None
+
+def check_15m_rejection(bars_15m, direction, entry, sl):
+    if not bars_15m or len(bars_15m) < 3:
+        return False, "insufficient_15m"
+    trs = []
+    for i in range(1, len(bars_15m)):
+        b, pc = bars_15m[i], bars_15m[i - 1]["close"]
+        trs.append(max(b["high"] - b["low"], abs(b["high"] - pc), abs(b["low"] - pc)))
+    atr = sum(trs[-14:]) / min(14, len(trs)) if trs else 0.0
+    if atr <= 0: return False, "atr_zero"
+    near_zone = lambda p: (abs(p - sl) <= 2.2 * atr) or (abs(p - entry) <= 2.2 * atr)
+    for b in bars_15m[-10:]:
+        rng = b["high"] - b["low"]
+        if rng <= 0: continue
+        if direction == "BUY":
+            lw = min(b["open"], b["close"]) - b["low"]
+            if lw >= 0.45 * rng and lw >= 1.0 * atr and near_zone(b["low"]):
+                return True, f"bull_reject@{b['time'].strftime('%H:%M')}"
+        else:
+            uw = b["high"] - max(b["open"], b["close"])
+            if uw >= 0.45 * rng and uw >= 1.0 * atr and near_zone(b["high"]):
+                return True, f"bear_reject@{b['time'].strftime('%H:%M')}"
+    return False, "no_wick_near_zone"
+
+def compute_sizing(equity, sl_dist_usd):
+    """Return dict {mode, layers, ...} or None if even 1oz exceeds cap."""
+    low_mode = equity < 50.0
+    max_risk_frac = 0.40 if low_mode else 0.20
+    max_risk_usd = equity * max_risk_frac
+    loss_per_oz = sl_dist_usd + SPREAD
+
+    def _low_fallback():
+        for oz in (2.0, 1.0):
+            if oz * loss_per_oz <= max_risk_usd:
+                return {"mode": "low",
+                        "layers": [{"lots": oz / 100.0, "oz": oz}],
+                        "sl_dist": sl_dist_usd,
+                        "risk_usd": oz * loss_per_oz,
+                        "max_risk_frac": max_risk_frac}
+        return None
+
+    if low_mode:
+        return _low_fallback()
+
+    # High mode: L1=3, L2=3, L3=5 oz total 11oz
+    for combo in ([3, 3, 5], [3, 3, 3]):
+        if sum(combo) * loss_per_oz <= max_risk_usd:
+            return {"mode": "high",
+                    "layers": [{"lots": oz / 100.0, "oz": float(oz), "level": f"L{i+1}"}
+                               for i, oz in enumerate(combo)],
+                    "sl_dist": sl_dist_usd,
+                    "risk_usd": sum(combo) * loss_per_oz,
+                    "max_risk_frac": max_risk_frac}
+    return _low_fallback()
+
+def validate_decision(decision, pattern, entry, sl, tp, trend_1h, trend_4h, equity):
+    reasons = []
+    if decision not in ("BUY", "SELL"):
+        return False, ["decision_not_trade"], None
+    if not check_pattern_direction(pattern, decision):
+        return False, [f"pattern_direction_contradiction:{pattern}->{decision}"], None
+    if trend_1h == "UP"   and decision == "SELL": return False, ["1h_trend_up_vs_sell"], None
+    if trend_1h == "DOWN" and decision == "BUY":  return False, ["1h_trend_down_vs_buy"], None
+    if entry is None or sl is None or tp is None:
+        return False, ["missing_prices"], None
+    sl_dist, tp_dist = abs(entry - sl), abs(tp - entry)
+    if sl_dist < MIN_SL_PIPS * PIP:
+        return False, [f"sl_too_tight:{sl_dist:.2f}<{MIN_SL_PIPS*PIP:.2f}"], None
+    rr = tp_dist / sl_dist if sl_dist > 0 else 0
+    if rr < 1.5:
+        return False, [f"rr_too_low:{rr:.2f}"], None
+    if rr > 3.0:
+        tp = entry + 3.0 * sl_dist if decision == "BUY" else entry - 3.0 * sl_dist
+        rr = 3.0
+        reasons.append("rr_trimmed_to_3R")
+    sizing = compute_sizing(equity, sl_dist)
+    if sizing is None:
+        return False, ["lockout_even_1oz_over_cap"], None
+    return True, reasons, {"sizing": sizing, "entry": entry, "sl": sl,
+                           "tp": tp, "rr": rr}
+
+# ---------------- SIM ----------------
+def build_layers_for_sim(direction, entry, sl, tp, sizing):
+    if sizing["mode"] == "low":
+        return [{"oz": l["oz"], "entry": entry, "tp": tp} for l in sizing["layers"]]
+    layers_out = []
+    sl_dist = abs(entry - sl)
+    if direction == "BUY":
+        l2_entry = entry - 0.35 * sl_dist
+        l3_entry = entry - 0.70 * sl_dist
+    else:
+        l2_entry = entry + 0.35 * sl_dist
+        l3_entry = entry + 0.70 * sl_dist
+    ls = sizing["layers"]
+    layers_out.append({"oz": ls[0]["oz"], "entry": entry,   "tp": tp})
+    layers_out.append({"oz": ls[1]["oz"], "entry": l2_entry, "tp": entry})
+    layers_out.append({"oz": ls[2]["oz"], "entry": l3_entry, "tp": l2_entry})
+    return layers_out
+
+def simulate_trade(future_bars, direction, layers, sl):
+    states = [{"oz": l["oz"], "entry": l["entry"], "tp": l["tp"],
+               "active": (i == 0), "closed": False,
+               "exit_price": None, "exit_type": None}
+              for i, l in enumerate(layers)]
+    any_tp_hit = False
+    for bar in future_bars:
+        sl_hit = (bar["low"] <= sl) if direction == "BUY" else (bar["high"] >= sl)
+        if sl_hit:
+            for s in states:
+                if s["active"] and not s["closed"]:
+                    s["closed"] = True
+                    s["exit_price"] = sl; s["exit_type"] = "SL"
+            break
+        for s in states:
+            if s["active"] and not s["closed"]:
+                hit = (bar["high"] >= s["tp"]) if direction == "BUY" else (bar["low"] <= s["tp"])
+                if hit:
+                    s["closed"] = True
+                    s["exit_price"] = s["tp"]; s["exit_type"] = "TP"
+                    any_tp_hit = True
+        if not any_tp_hit:
+            for s in states:
+                if not s["active"] and not s["closed"]:
+                    if bar["low"] <= s["entry"] <= bar["high"]:
+                        s["active"] = True
+        if all(s["closed"] for s in states):
+            break
+    last_close = future_bars[-1]["close"] if future_bars else None
+    for s in states:
+        if not s["closed"] and last_close is not None:
+            s["closed"] = True
+            s["exit_price"] = last_close; s["exit_type"] = "TIMEOUT"
+    return states
+
+def compute_pnl(direction, states):
+    pnl = 0.0
+    for s in states:
+        if s["exit_price"] is None: continue
+        gross = (s["exit_price"] - s["entry"]) * s["oz"] if direction == "BUY" \
+                else (s["entry"] - s["exit_price"]) * s["oz"]
+        pnl += gross - s["oz"] * SPREAD
+    return pnl
+
+# ---------------- TELEGRAM ----------------
+def tg_send_photo(path, caption=""):
+    if not TG_TOKEN or not TG_CHAT_ID:
+        log("  TG secrets missing"); return
+    try:
+        with open(path, "rb") as f:
+            r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
+                              data={"chat_id": TG_CHAT_ID, "caption": caption[:1024]},
+                              files={"photo": f}, timeout=60)
+        if r.status_code != 200:
+            log(f"  TG photo fail: {r.status_code}")
+    except Exception as e:
+        log(f"  TG photo err: {e}")
+
+def tg_send_msg(text):
     if not TG_TOKEN or not TG_CHAT_ID: return
     try:
         requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                      json={"chat_id": TG_CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=10)
-    except: pass
+                      data={"chat_id": TG_CHAT_ID, "text": text[:4000],
+                            "parse_mode": "Markdown"}, timeout=30)
+    except Exception as e:
+        log(f"  TG msg err: {e}")
 
-def tg_photo(caption, photo_path):
-    if not TG_TOKEN or not TG_CHAT_ID: return
-    try:
-        with open(photo_path, "rb") as f:
-            requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
-                          data={"chat_id": TG_CHAT_ID, "caption": caption, "parse_mode": "Markdown"},
-                          files={"photo": f}, timeout=30)
-    except: pass
+# ---------------- CANDIDATES ----------------
+def pick_candidates(bars_15m, n):
+    total = len(bars_15m)
+    if total < 300 or n <= 0: return []
+    start_idx, end_idx = 96, total - 200
+    if end_idx <= start_idx:
+        return [bars_15m[start_idx]["time"]]
+    step = (end_idx - start_idx) // max(1, n)
+    return [bars_15m[start_idx + i * step]["time"] for i in range(n)]
 
-def fetch_tradfi(symbol, kline_type, limit=1000):
-    out = []
-    end_time = int(time.time())
-    while len(out) < limit:
-        req_limit = min(500, limit - len(out))
-        r = requests.get(f"{REST}/tradfi/symbols/{symbol}/klines",
-                         params={"kline_type": kline_type, "limit": req_limit, "end_time": end_time}, timeout=20)
-        if r.status_code != 200: break
-        rows = r.json().get("data", {}).get("list", [])
-        if not rows: break
-        batch = [{"t": int(x["t"]), "o": float(x["o"]), "h": float(x["h"]),
-                  "l": float(x["l"]), "c": float(x["c"])} for x in rows]
-        batch.sort(key=lambda x: x["t"])
-        out = batch + out
-        end_time = batch[0]["t"] - 1
-        time.sleep(0.1)
-    return out
+def slice_before(bars, end_time, count):
+    f = [b for b in bars if b["time"] <= end_time]
+    return f[-count:] if count > 0 else []
 
-# ================= RENDER RAW CHART (for Pass 1 AI) =================
-def render_raw_lineup(m4h, m1h, ts, entry):
-    plt.style.use("dark_background")
-    fig, axes = plt.subplots(2, 1, figsize=(14, 10))
-    panels = [(m4h, "4H RAW"), (m1h, "1H RAW Setup")]
-    for ax, (data, title) in zip(axes, panels):
-        n = len(data)
-        for i, c in enumerate(data):
-            color = "#26a69a" if c["c"] >= c["o"] else "#ef5350"
-            ax.plot([i, i], [c["l"], c["h"]], color=color, linewidth=0.5, alpha=0.9)
-            ax.plot([i, i], [min(c["o"], c["c"]), max(c["o"], c["c"])], color=color, linewidth=1.4)
-        ax.axhline(data[-1]["c"], color="cyan", linestyle="-", linewidth=1.0, alpha=0.85)
-        ax.text(n - 1, data[-1]["c"], f" {data[-1]['c']:.2f}", color="cyan", fontsize=9, va="bottom", ha="right", fontweight="bold")
-        ax.set_title(f"{title} | bars 0..{n-1} (left→right)", fontsize=10, color="white")
-        ax.set_xlim(-1, n)
-        ax.set_xticks([0, n//4, n//2, 3*n//4, n-1])
-        ax.tick_params(colors="gray", labelsize=8)
-        ax.grid(alpha=0.15, color="gray")
-        ax.set_facecolor("#0d1117")
-    ts_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    fig.suptitle(f"King GBM RAW Lineup | {SYMBOL} | {ts_str} | Touch {entry:.2f}", fontsize=12, color="white")
-    fig.tight_layout()
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=72, bbox_inches="tight", facecolor="black")
-    plt.close(fig)
-    return buf.getvalue()
+def slice_after(bars, after_time, count):
+    f = [b for b in bars if b["time"] > after_time]
+    return f[:count]
 
-# ================= DRAW AI-PROVIDED LINES =================
-def draw_ai_panel(ax, data, title, ai_trendlines, ai_zones, pattern_name):
-    n = len(data)
-    for i, c in enumerate(data):
-        color = "#26a69a" if c["c"] >= c["o"] else "#ef5350"
-        ax.plot([i, i], [c["l"], c["h"]], color=color, linewidth=0.5, alpha=0.9)
-        ax.plot([i, i], [min(c["o"], c["c"]), max(c["o"], c["c"])], color=color, linewidth=1.4)
-    for z in ai_zones:
-        try:
-            price = float(z["price"]); ztype = z.get("type", "support")
-        except: continue
-        half = price * 0.0025
-        col = "#ef5350" if ztype == "resistance" else "#26a69a"
-        ax.axhspan(price - half, price + half, color=col, alpha=0.20)
-        ax.axhline(price, color=col, linestyle="--", linewidth=1.0, alpha=0.8)
-    for tl in ai_trendlines:
-        try:
-            x1 = int(tl["start_bar"]); y1 = float(tl["start_price"])
-            x2 = int(tl["end_bar"]); y2 = float(tl["end_price"])
-        except: continue
-        if x1 < 0 or x2 < 0 or x1 >= n or x2 >= n or x1 == x2: continue
-        slope = (y2 - y1) / (x2 - x1)
-        x_end = n + 6
-        y_end = y2 + slope * (x_end - x2)
-        ax.plot([x1, x_end], [y1, y_end], color="white", linewidth=1.5, alpha=0.9)
-    ax.axhline(data[-1]["c"], color="cyan", linestyle="-", linewidth=1.0, alpha=0.85)
-    ax.text(n - 1, data[-1]["c"], f" {data[-1]['c']:.2f}", color="cyan", fontsize=9, va="bottom", ha="right", fontweight="bold")
-    ax.set_title(f"{title} | Pattern: {pattern_name}", fontsize=10, color="white")
-    ax.set_xlim(-1, n + 8)
-    ax.set_xticks([0, n//4, n//2, 3*n//4, n-1])
-    ax.tick_params(colors="gray", labelsize=8)
-    ax.grid(alpha=0.15, color="gray")
-    ax.set_facecolor("#0d1117")
-
-def render_ai_marked(m4h, m1h, ts, entry, ai_data):
-    plt.style.use("dark_background")
-    fig, axes = plt.subplots(2, 1, figsize=(14, 10))
-    tls = ai_data.get("trendlines", []) or []
-    zones = ai_data.get("zones", []) or []
-    tls_4h = [t for t in tls if str(t.get("timeframe", "1H")).upper() == "4H"]
-    tls_1h = [t for t in tls if str(t.get("timeframe", "1H")).upper() != "4H"]
-    zones_4h = [z for z in zones if str(z.get("timeframe", "1H")).upper() == "4H"]
-    zones_1h = [z for z in zones if str(z.get("timeframe", "1H")).upper() != "4H"]
-    pat_4h = ai_data.get("pattern_4h", "none")
-    pat_1h = ai_data.get("pattern_1h", "none")
-    draw_ai_panel(axes[0], m4h, "4H AI-marked", tls_4h, zones_4h, pat_4h)
-    draw_ai_panel(axes[1], m1h, "1H AI-marked", tls_1h, zones_1h, pat_1h)
-    ts_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    fig.suptitle(f"King GBM AI-marked | {SYMBOL} | {ts_str} | Touch {entry:.2f}", fontsize=12, color="white")
-    fig.tight_layout()
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=72, bbox_inches="tight", facecolor="black")
-    plt.close(fig)
-    return buf.getvalue()
-
-def render_trade_chart(m15_window, trade, out_path):
-    plt.style.use("dark_background")
-    fig, ax = plt.subplots(figsize=(10, 5))
-    for i, c in enumerate(m15_window):
-        color = "#26a69a" if c["c"] >= c["o"] else "#ef5350"
-        ax.plot([i, i], [c["l"], c["h"]], color=color, linewidth=0.6)
-        ax.plot([i, i], [min(c["o"], c["c"]), max(c["o"], c["c"])], color=color, linewidth=1.3)
-    ax.axhline(trade["entry"], color="cyan", linestyle="-", linewidth=1.3, label=f"Entry {trade['entry']:.2f}")
-    ax.axhline(trade["sl"], color="red", linestyle="--", linewidth=1.3, label=f"SL {trade['sl']:.2f} ({trade.get('sl_pips',0):.0f}p)")
-    ax.axhline(trade["tp"], color="green", linestyle="--", linewidth=1.3, label=f"TP {trade['tp']:.2f} ({trade.get('tp_pips',0):.0f}p)")
-    ax.set_title(f"{SYMBOL} {trade['decision']} | Entry {trade['entry']:.2f} | RR {trade.get('rr',0):.2f}", fontsize=10, color="white")
-    ax.set_xticks([])
-    ax.grid(alpha=0.15, color="gray")
-    ax.legend(loc="upper left", fontsize=8)
-    fig.savefig(out_path, format="png", dpi=80, bbox_inches="tight", facecolor="black")
-    plt.close(fig)
-    return out_path
-
-# ================= AI PROVIDERS =================
-WORKING_PROVIDER = None
-WORKING_MODEL = None
-
-def probe_providers():
-    global WORKING_PROVIDER, WORKING_MODEL
-    if GROQ_API_KEY:
-        models = []
-        if GROQ_MODEL_SECRET: models.append(GROQ_MODEL_SECRET)
-        models += ["qwen/qwen3.8-27b","qwen/qwen3.6-27b","meta-llama/llama-4-scout-17b-16e-instruct"]
-        for m in models:
-            try:
-                r = requests.post("https://api.groq.com/openai/v1/chat/completions",
-                                  headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-                                  json={"model": m, "messages": [{"role":"user","content":"Reply OK"}], "max_tokens": 5},
-                                  timeout=REQUEST_TIMEOUT)
-                if r.status_code == 200:
-                    print(f"✅ Groq OK: {m}")
-                    WORKING_PROVIDER = "groq"; WORKING_MODEL = m; return
-            except: pass
-    if GEMINI_API_KEY:
-        for m in ["gemini-3.5-flash-lite","gemini-3.8-flash","gemini-3.5-flash"]:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
-            try:
-                r = requests.post(url, json={"contents":[{"parts":[{"text":"Reply OK"}]}]}, timeout=REQUEST_TIMEOUT)
-                if r.status_code == 200:
-                    print(f"✅ Gemini OK: {m}")
-                    WORKING_PROVIDER = "gemini"; WORKING_MODEL = m; return
-            except: pass
-
-def call_groq_raw(prompt, img_bytes):
-    payload = {"model": WORKING_MODEL, "messages": [{"role":"user","content":[
-        {"type":"text","text":prompt},
-        {"type":"image_url","image_url":{"url":f"data:image/png;base64,{base64.b64encode(img_bytes).decode()}"}}]}],
-        "max_tokens":700,"temperature":0.15}
-    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-    for _ in range(MAX_RETRIES):
-        r = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
-        if r.status_code == 200: return r.json()["choices"][0]["message"]["content"]
-        if r.status_code == 429: time.sleep(RETRY_SLEEP); continue
-        return None
-    return None
-
-def call_gemini_raw(prompt, img_bytes):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{WORKING_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    payload = {"contents":[{"parts":[
-        {"text":prompt},
-        {"inline_data":{"mime_type":"image/png","data":base64.b64encode(img_bytes).decode()}}]}],
-        "generationConfig":{"temperature":0.15,"maxOutputTokens":700}}
-    for _ in range(MAX_RETRIES):
-        r = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
-        if r.status_code == 200:
-            try: return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            except: return None
-        if r.status_code == 429: time.sleep(RETRY_SLEEP); continue
-        return None
-    return None
-
-def ask_vision(prompt, img_bytes):
-    global WORKING_MODEL, WORKING_PROVIDER
-    if WORKING_PROVIDER == "groq":
-        t = call_groq_raw(prompt, img_bytes)
-        if t: return t
-        if GEMINI_API_KEY:
-            for m in ["gemini-3.5-flash-lite","gemini-3.8-flash"]:
-                WORKING_MODEL = m
-                t = call_gemini_raw(prompt, img_bytes)
-                if t: WORKING_PROVIDER = "gemini"; return t
-    elif WORKING_PROVIDER == "gemini":
-        t = call_gemini_raw(prompt, img_bytes)
-        if t: return t
-        if GROQ_API_KEY:
-            for m in [GROQ_MODEL_SECRET,"qwen/qwen3.8-27b"]:
-                if not m: continue
-                WORKING_MODEL = m
-                t = call_groq_raw(prompt, img_bytes)
-                if t: WORKING_PROVIDER = "groq"; return t
-    return None
-
-def parse_json_robust(text):
-    if not text: return None
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```\w*\n?", "", text); text = re.sub(r"\n?```$", "", text)
-    s = text.find("{"); e = text.rfind("}")
-    if s == -1 or e == -1: return None
-    try: return json.loads(text[s:e+1])
-    except: return None
-
-# ================= PROMPTS =================
-CLASS_RULES = """King GBM class rules:
-- Look left first: major SNR zones with 2+ clear rejections = strong; SBR/RBS flips add strength.
-- Structure: HH/HL = uptrend, LH/LL = downtrend.
-- Patterns: Double Top/Bottom, Triple Top/Bottom, Head & Shoulders / Inverse, Ascending/Descending/Symmetrical Triangle, Channel Up/Down, Rising/Falling Wedge, Rectangle, Flag, Pennant.
-- Direction rules: Double/Triple Top, H&S, Rising Wedge, Descending Triangle, Channel Down = SELL only. Double/Triple Bottom, Inverse H&S, Falling Wedge, Ascending Triangle, Channel Up = BUY only. Rectangle/Symmetrical Triangle = breakout-dependent.
-- Trendlines: drawn through 2-3 major swing highs/lows with body containment; a broken body invalidates the line.
-- Scalper: 15-30 pips target, 2h max hold.
-"""
-
-def build_pass1_prompt(cand):
-    return f"""You are King GBM, a Gold scalper. You see a RAW 4H + 1H chart (no lines drawn yet).
-Each panel: bars indexed 0 (oldest, left) to N-1 (latest, right); y-axis is price; cyan line = current price.
-
-{CLASS_RULES}
-
-Task:
-1. Identify any King GBM chart pattern on 4H and 1H.
-2. Identify the relevant trendlines (upper resistance / lower support) using bar_index and price.
-3. Identify 1-3 key horizontal SNR levels (support/resistance).
-4. Current 1H price is touching {cand['touched'][0]} @ {cand['zone']:.2f}. 1H close = {cand['entry']:.2f}. 1H trend (SMA20) = {cand['trend']}.
-
-Return ONLY JSON (no markdown):
-{{
-  "pattern_4h": "double_top|double_bottom|triple_top|triple_bottom|h_and_s|ih_and_s|ascending_triangle|descending_triangle|symmetrical_triangle|channel_up|channel_down|rising_wedge|falling_wedge|rectangle|flag|pennant|none",
-  "pattern_1h": "same list",
-  "direction_bias": "BUY|SELL|WAIT",
-  "trendlines": [
-    {{"timeframe":"4H|1H","type":"resistance|support","start_bar":int,"start_price":float,"end_bar":int,"end_price":float}}
-  ],
-  "zones": [
-    {{"timeframe":"4H|1H","type":"support|resistance","price":float}}
-  ],
-  "reason": "short"
-}}
-Use only bars that exist in the chart (0..N-1). Maximum 3 trendlines total and 4 zones total. If no valid pattern or no clear lines, return empty lists and "none"/"WAIT".
-"""
-
-def build_pass2_prompt(cand, ai_data):
-    return f"""You are King GBM. This is the SAME chart, now MARKED with the trendlines/zones you previously identified:
-- pattern_4h = {ai_data.get('pattern_4h')}
-- pattern_1h = {ai_data.get('pattern_1h')}
-- direction_bias = {ai_data.get('direction_bias')}
-- current 1H close = {cand['entry']:.2f}, touching {cand['touched'][0]} @ {cand['zone']:.2f}, 1H trend = {cand['trend']}
-
-Be adversarial — try to INVALIDATE your own drawing and pattern:
-1. Are white trendlines drawn on real swing points? Did any candle body break them?
-2. Is the identified pattern actually textbook (not forced)?
-3. Is price at the pattern boundary / key zone with a 15m rejection?
-4. Direction must obey King rule (Double/Triple Top, H&S, Rising Wedge = SELL only; Double/Triple Bottom, Inverse H&S, Falling Wedge = BUY only).
-5. Give Entry, SL (beyond rejection wick / pattern boundary, min 15 pips) and TP (next opposing zone, RR 1.5-3.0).
-6. If anything is unclear → decision WAIT.
-
-Return ONLY JSON (no markdown):
-{{
-  "drawing_valid": true|false,
-  "decision": "BUY|SELL|WAIT",
-  "confidence": 0-100,
-  "entry": float|null,
-  "sl": float|null,
-  "tp": float|null,
-  "trigger_quality": "clean|weak|none",
-  "pattern": "same list|none",
-  "reason": "short"
-}}
-"""
-
-# ================= 15m REJECTION / EXITS =================
-def check_15m_rejection(m15, zone, direction):
-    if len(m15) < 3: return None
-    for c in m15[-3:]:
-        body = abs(c["c"] - c["o"]) or 0.0001
-        if direction == "BUY":
-            lw = min(c["o"], c["c"]) - c["l"]
-            if lw >= body * 1.2 and c["l"] <= zone * 1.003:
-                return c
-        else:
-            uw = c["h"] - max(c["o"], c["c"])
-            if uw >= body * 1.2 and c["h"] >= zone * 0.997:
-                return c
-    return None
-
-def validate_exits(decision, entry, ai_sl, ai_tp, rej_candle, sup_zones, res_zones, equity, mode):
-    """Enforce structural SL min 15p, TP RR 1.5-3, risk cap, 3/2/1 oz ladder in low mode."""
-    if decision == "BUY":
-        struct_sl = rej_candle["l"] - 5 * PIP_VALUE
-    else:
-        struct_sl = rej_candle["h"] + 5 * PIP_VALUE
-    # Use structural SL unless AI SL is even wider (safer) but within max
-    if ai_sl is not None:
-        if decision == "BUY": sl = min(struct_sl, ai_sl)
-        else: sl = max(struct_sl, ai_sl)
-    else:
-        sl = struct_sl
-    sl_dist = abs(entry - sl)
-    sl_dist = max(sl_dist, MIN_SL_PIPS * PIP_VALUE)
-    sl_dist = min(sl_dist, MAX_SL_PIPS * PIP_VALUE)
-    sl = entry - sl_dist if decision == "BUY" else entry + sl_dist
-    
-    # TP: AI tp if valid RR, else next zone, else 2R
-    tp = ai_tp
-    valid_tp = False
-    if tp is not None:
-        rr0 = abs(tp - entry) / sl_dist
-        if MIN_RR <= rr0 <= MAX_RR:
-            valid_tp = True
-    if not valid_tp:
-        if decision == "BUY":
-            above = [z for z in res_zones if z > entry + 3 * PIP_VALUE]
-            tp = min(above) if above else entry + 2.0 * sl_dist
-        else:
-            below = [z for z in sup_zones if z < entry - 3 * PIP_VALUE]
-            tp = max(below) if below else entry - 2.0 * sl_dist
-    tp_dist = abs(tp - entry)
-    rr = tp_dist / sl_dist
-    if rr < MIN_RR: tp_dist = 2.0 * sl_dist
-    elif rr > MAX_RR: tp_dist = MAX_RR * sl_dist
-    rr_final = tp_dist / sl_dist
-    tp = entry + tp_dist if decision == "BUY" else entry - tp_dist
-    
-    # Sizing with 3/2/1 oz ladder in low mode (and risk cap)
-    max_risk = MAX_RISK_LOW if mode == "low" else MAX_RISK_HIGH
-    if mode == "low":
-        oz_opts = [o * CONTRACT_SIZE for o in LOW_OPTIONS]  # 3, 2, 1 oz
-    else:
-        oz_opts = [HIGH_L1 * CONTRACT_SIZE]
-    oz_chosen = None
-    for oz in oz_opts:
-        total_risk = (sl_dist + SPREAD_PER_OZ) * oz
-        if total_risk <= equity * max_risk:
-            oz_chosen = oz; break
-    if oz_chosen is None:
-        return None
-    return {"sl": sl, "tp": tp, "sl_pips": sl_dist / PIP_VALUE,
-            "tp_pips": tp_dist / PIP_VALUE, "rr": rr_final, "oz": oz_chosen}
-
-# ================= SIMULATION =================
-def simulate_trade(sig, m5_list, oz_first, mode):
-    decision = sig["decision"]; entry = sig["entry"]; sl = sig["sl"]; tp_l1 = sig["tp"]
-    if mode == "low":
-        layers = [{"entry": entry, "oz": oz_first, "tp": tp_l1, "active": True, "level": 1}]
-    else:
-        sl_dist = abs(entry - sl)
-        if decision == "BUY":
-            l2_trig = entry - sl_dist / 3; l3_trig = entry - sl_dist * 2 / 3
-            l2_tp = entry - LAYER_TP_BUFFER; l3_tp = l2_trig - LAYER_TP_BUFFER
-        else:
-            l2_trig = entry + sl_dist / 3; l3_trig = entry + sl_dist * 2 / 3
-            l2_tp = entry + LAYER_TP_BUFFER; l3_tp = l2_trig + LAYER_TP_BUFFER
-        layers = [
-            {"entry": entry, "oz": HIGH_L1 * CONTRACT_SIZE, "tp": tp_l1, "active": True, "level": 1},
-            {"entry": l2_trig, "oz": HIGH_L2 * CONTRACT_SIZE, "tp": l2_tp, "active": False, "trigger": l2_trig, "level": 2},
-            {"entry": l3_trig, "oz": HIGH_L3 * CONTRACT_SIZE, "tp": l3_tp, "active": False, "trigger": l3_trig, "level": 3},
-        ]
-    start_ts = sig["ts"] + 300; end_ts = sig["ts"] + MAX_HOLD_MINUTES * 60
-    total_pnl = 0.0; outcomes = []; last_c = entry
-    for mts, mo, mh, ml, mc in m5_list:
-        if mts < start_ts: continue
-        if mts > end_ts: break
-        last_c = mc
-        for layer in layers:
-            if layer["active"] or "trigger" not in layer: continue
-            trig = layer["trigger"]
-            if decision == "BUY" and ml <= trig: layer["active"] = True
-            elif decision == "SELL" and mh >= trig: layer["active"] = True
-        sl_hit = (ml <= sl) if decision == "BUY" else (mh >= sl)
-        if sl_hit:
-            for layer in layers:
-                if not layer["active"]: continue
-                pnl = ((sl - layer["entry"]) if decision == "BUY" else (layer["entry"] - sl)) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
-                total_pnl += pnl; outcomes.append({"level": layer["level"], "outcome": "SL", "pnl": pnl}); layer["active"] = False
-            break
-        for layer in layers:
-            if not layer["active"]: continue
-            tp = layer["tp"]
-            tp_hit = (mh >= tp) if decision == "BUY" else (ml <= tp)
-            if tp_hit:
-                pnl = ((tp - layer["entry"]) if decision == "BUY" else (layer["entry"] - tp)) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
-                total_pnl += pnl; outcomes.append({"level": layer["level"], "outcome": "TP", "pnl": pnl}); layer["active"] = False
-        if not any(l["active"] for l in layers): break
-    for layer in layers:
-        if not layer["active"]: continue
-        pnl = ((last_c - layer["entry"]) if decision == "BUY" else (layer["entry"] - last_c)) * layer["oz"] - SPREAD_PER_OZ * layer["oz"]
-        total_pnl += pnl; outcomes.append({"level": layer["level"], "outcome": "TIME_STOP", "pnl": pnl}); layer["active"] = False
-    return {"pnl": total_pnl, "outcomes": outcomes, "mode": mode}
-
-# ================= MAIN =================
+# ---------------- MAIN ----------------
 def main():
-    global WORKING_PROVIDER, WORKING_MODEL
-    if not GROQ_API_KEY and not GEMINI_API_KEY:
-        print("ERROR: missing AI keys"); return
-    probe_providers()
-    if not WORKING_PROVIDER:
-        print("ERROR: no working AI model"); return
-    print(f"King GBM v10 | AI-first 2-pass drawing | ${STARTING_CAPITAL} | Bitget 2000x")
-    h4 = fetch_tradfi(SYMBOL, "4h", 600); h1 = fetch_tradfi(SYMBOL, "1h", 2000)
-    m15 = fetch_tradfi(SYMBOL, "15m", 4000); m5 = fetch_tradfi(SYMBOL, "5m", 12000)
-    print(f"Loaded 4H {len(h4)} | 1H {len(h1)} | 15m {len(m15)} | 5m {len(m5)}")
-    m5_list = [(c["t"], c["o"], c["h"], c["l"], c["c"]) for c in m5]
-    now_ts = h1[-1]["t"]; start_ts = now_ts - SAMPLE_DAYS * 86400
-    candidates = []; last_cand_ts = 0
-    for i in range(150, len(h1)):
-        hour_ts = h1[i]["t"]
-        if hour_ts < start_ts: continue
-        if len(candidates) >= MAX_CANDIDATES: break
-        if hour_ts - last_cand_ts < ENTRY_COOLDOWN_HOURS * 3600: continue
-        h1_prior = h1[i-150:i]
-        if len(h1_prior) < 100: continue
-        sma20 = sum(c["c"] for c in h1[i-20:i]) / 20
-        prev_close = h1[i-1]["c"]
-        trend = "up" if prev_close > sma20 else "down"
-        # Candidate just based on price touching a swing low/high cluster (no drawn lines)
-        hour_m5 = [c for c in m5 if c["t"] >= hour_ts and c["t"] < hour_ts + 3600]
-        if not hour_m5: continue
-        # simple reference zone: recent 24h low/high midpoint
-        recent = h1[i-48:i]
-        lo = min(c["l"] for c in recent); hi = max(c["h"] for c in recent)
-        found = None
-        if trend == "up":
-            for c5 in hour_m5:
-                if abs(c5["l"] - lo) / PIP_VALUE <= 20:
-                    found = {"ts": c5["t"], "entry": c5["c"], "zone": lo, "touched": ("support", lo), "trend": trend}
-                    break
-        else:
-            for c5 in hour_m5:
-                if abs(c5["h"] - hi) / PIP_VALUE <= 20:
-                    found = {"ts": c5["t"], "entry": c5["c"], "zone": hi, "touched": ("resistance", hi), "trend": trend}
-                    break
-        if not found or is_news_window(found["ts"]): continue
-        m15_prior = [c for c in m15 if c["t"] <= found["ts"]]
-        if len(m15_prior) < 20: continue
-        found["m15_window"] = m15_prior[-120:]
-        found["m1h_window"] = h1[i-100:i]
-        found["m4h_window"] = [c for c in h4 if c["t"] <= found["ts"]][-100:]
-        candidates.append(found); last_cand_ts = found["ts"]
-        print(f"Candidate {len(candidates)}: {datetime.fromtimestamp(found['ts'], tz=timezone.utc).strftime('%Y-%m-%d %H:%M')} {found['trend']} {found['touched'][0]}@{found['zone']:.2f}")
-    print(f"\nFound {len(candidates)} candidates. Running AI-first 2-pass pipeline...\n")
-    equity = STARTING_CAPITAL; peak = equity; max_dd = 0.0; trade_log = []; ai_errors = 0
-    for idx, cand in enumerate(candidates):
-        print(f"[{idx+1}/{len(candidates)}] eq=${equity:.2f} {cand['trend']} {cand['touched'][0]}@{cand['zone']:.2f}")
-        raw_png = render_raw_lineup(cand["m4h_window"], cand["m1h_window"], cand["ts"], cand["entry"])
-        raw_path = os.path.join(ARTIFACT_DIR, f"raw_{idx+1:02d}.png")
-        with open(raw_path, "wb") as f: f.write(raw_png)
-        tg_photo(f"RAW #{idx+1} {cand['trend']} touch @ {cand['entry']:.2f} (Pass1)", raw_path)
-        
-        # PASS 1
-        p1_text = ask_vision(build_pass1_prompt(cand), raw_png)
-        ai1 = parse_json_robust(p1_text)
-        if not ai1:
-            print("  Pass1 AI error"); ai_errors += 1; time.sleep(SLEEP_BETWEEN_CALLS); continue
-        print(f"  Pass1: pat4h={ai1.get('pattern_4h')} pat1h={ai1.get('pattern_1h')} bias={ai1.get('direction_bias')} lines={len(ai1.get('trendlines',[]))} zones={len(ai1.get('zones',[]))}")
-        
-        # DRAW AI lines
-        marked_png = render_ai_marked(cand["m4h_window"], cand["m1h_window"], cand["ts"], cand["entry"], ai1)
-        marked_path = os.path.join(ARTIFACT_DIR, f"marked_{idx+1:02d}.png")
-        with open(marked_path, "wb") as f: f.write(marked_png)
-        tg_photo(f"AI-MARKED #{idx+1} pat1H={ai1.get('pattern_1h')} bias={ai1.get('direction_bias')}", marked_path)
-        
-        # PASS 2
-        p2_text = ask_vision(build_pass2_prompt(cand, ai1), marked_png)
-        ai2 = parse_json_robust(p2_text)
-        if not ai2:
-            print("  Pass2 AI error"); ai_errors += 1; time.sleep(SLEEP_BETWEEN_CALLS); continue
-        drawing_valid = bool(ai2.get("drawing_valid"))
-        decision = (ai2.get("decision") or "WAIT").upper()
-        conf = ai2.get("confidence", 0)
-        trigger = ai2.get("trigger_quality", "none")
-        print(f"  Pass2: valid={drawing_valid} {decision} conf={conf} trigger={trigger}")
-        tg_photo(f"VERIFY #{idx+1} valid={drawing_valid} {decision} conf={conf} trig={trigger}", marked_path)
-        
-        if not drawing_valid or decision not in ("BUY","SELL") or conf < MIN_CONFIDENCE or trigger == "none":
-            time.sleep(SLEEP_BETWEEN_CALLS); continue
-        
-        # Enforce pattern-direction from AI Pass1/Pass2 pattern
-        pat_name = ai2.get("pattern") or ai1.get("pattern_1h") or "none"
-        pat_lower = str(pat_name).lower()
-        dir_ok = True
-        if ("top" in pat_lower or "h_and_s" in pat_lower or "rising_wedge" in pat_lower or "channel_down" in pat_lower) and "bottom" not in pat_lower:
-            if decision != "SELL": dir_ok = False
-        if ("bottom" in pat_lower or "ih_and_s" in pat_lower or "falling_wedge" in pat_lower or "channel_up" in pat_lower):
-            if decision != "BUY": dir_ok = False
-        if not dir_ok:
-            print("  skipped: pattern-direction mismatch"); time.sleep(SLEEP_BETWEEN_CALLS); continue
-        
-        # 15m rejection required
-        rej = check_15m_rejection(cand["m15_window"], cand["zone"], decision)
-        if not rej:
-            print("  skipped: no 15m rejection"); time.sleep(SLEEP_BETWEEN_CALLS); continue
-        
-        mode = "low" if equity < SWITCH_CAPITAL else "high"
-        zones_1h = [float(z["price"]) for z in (ai1.get("zones") or []) if str(z.get("timeframe","1H")).upper() != "4H" and "price" in z]
-        sup_zones = [z for z in zones_1h if z < cand["entry"]]
-        res_zones = [z for z in zones_1h if z > cand["entry"]]
-        exits = validate_exits(decision, cand["entry"], ai2.get("sl"), ai2.get("tp"), rej, sup_zones, res_zones, equity, mode)
-        if exits is None:
-            print(f"  skipped: no viable exit for eq ${equity:.2f}"); time.sleep(SLEEP_BETWEEN_CALLS); continue
-        
-        sig = {"ts": cand["ts"], "decision": decision, "entry": cand["entry"], "sl": exits["sl"], "tp": exits["tp"]}
-        result = simulate_trade(sig, m5_list, exits["oz"], mode)
-        pnl = result["pnl"]; equity += pnl
-        if equity > peak: peak = equity
-        dd = (peak - equity) / peak * 100 if peak > 0 else 0
-        if dd > max_dd: max_dd = dd
-        outcome_str = "|".join(f"L{o['level']}:{o['outcome']}" for o in result["outcomes"]) or "NONE"
-        trade_log.append({"idx": idx+1, "mode": mode, "pattern": pat_name, "outcome": outcome_str, "pnl": pnl, "equity": equity,
-                          "sl_pips": exits["sl_pips"], "tp_pips": exits["tp_pips"], "rr": exits["rr"], "oz": exits["oz"]})
-        chart_path = os.path.join(ARTIFACT_DIR, f"trade_{idx+1:02d}_{decision}.png")
-        render_trade_chart(cand["m15_window"],
-                           {"decision": decision, "entry": cand["entry"], "sl": exits["sl"], "tp": exits["tp"],
-                            "sl_pips": exits["sl_pips"], "tp_pips": exits["tp_pips"], "rr": exits["rr"]}, chart_path)
-        tg_photo(f"📊 *{SYMBOL} {decision}* {pat_name} conf={conf}\nEntry {cand['entry']:.2f} | SL {exits['sl']:.2f} ({exits['sl_pips']:.0f}p) | TP {exits['tp']:.2f} ({exits['tp_pips']:.0f}p) | RR {exits['rr']:.2f}\nSize {exits['oz']:.0f} oz | {outcome_str} | PnL ${pnl:+.2f} | Eq ${equity:.2f}", chart_path)
-        time.sleep(SLEEP_BETWEEN_CALLS)
-    print("\n=== DYNAMIC MODE TRADE LOG ===")
-    print(f"{'#':>3} {'Mode':>4} {'Pattern':<20} {'Outcome':<20} {'SLp':>4} {'TPp':>4} {'RR':>5} {'Oz':>3} {'PnL':>8} {'Eq':>8}")
-    for t in trade_log:
-        print(f"{t['idx']:>3} {t['mode']:>4} {t['pattern'][:20]:<20} {t['outcome']:<20} {t['sl_pips']:>4.0f} {t['tp_pips']:>4.0f} {t['rr']:>5.2f} {t['oz']:>3.0f} ${t['pnl']:>+7.2f} ${t['equity']:>7.2f}")
-    print("\n=== FINAL ===")
-    print(f"AI errors: {ai_errors}")
-    print(f"Starting: ${STARTING_CAPITAL:.2f}")
-    print(f"Final equity: ${equity:.2f}")
-    print(f"Return: {((equity - STARTING_CAPITAL)/STARTING_CAPITAL*100):+.2f}%")
-    print(f"Max DD: {max_dd:.1f}%")
-    print(f"Trades taken: {len(trade_log)}")
-    print(f"Modes: low={sum(1 for t in trade_log if t['mode']=='low')} high={sum(1 for t in trade_log if t['mode']=='high')}")
+    log("=== King GBM v10 ===")
+    log(f"Start equity: ${START_EQUITY}")
+
+    log("Fetching 4H...")
+    bars_4h = fetch_klines("4h", limit=200);   log(f"  {len(bars_4h)} bars")
+    log("Fetching 1H...")
+    bars_1h = fetch_klines("1h", limit=500);   log(f"  {len(bars_1h)} bars")
+    log("Fetching 15M (paginated)...")
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    start_ts = now_ts - SAMPLE_DAYS * 86400
+    bars_15m = fetch_klines_paginated("15m", start_ts, now_ts, max_bars=4000)
+    log(f"  {len(bars_15m)} bars ({bars_15m[0]['time'] if bars_15m else '?'} → "
+        f"{bars_15m[-1]['time'] if bars_15m else '?'})")
+
+    if not bars_4h or not bars_1h or not bars_15m:
+        log("Insufficient data"); tg_send_msg("v10: insufficient data"); return
+
+    candidates = pick_candidates(bars_15m, MAX_CANDIDATES)
+    log(f"Candidates: {len(candidates)}")
+
+    equity = START_EQUITY
+    results = []
+
+    for ci, cand_time in enumerate(candidates):
+        log(f"\n--- Candidate {ci+1}/{len(candidates)} @ {cand_time} ---")
+        b4h = slice_before(bars_4h, cand_time, 60)
+        b1h = slice_before(bars_1h, cand_time, 80)
+        if len(b4h) < 20 or len(b1h) < 20:
+            log("  insufficient context"); continue
+
+        raw_path = f"/tmp/pass1_{ci}.png"
+        render_chart(b4h, b1h, markup=None,
+                     title=f"XAUUSD RAW — {cand_time.strftime('%Y-%m-%d %H:%M UTC')}",
+                     out_path=raw_path)
+        log("  Pass 1 → AI...")
+        raw_out, provider = ai_call(img_to_b64(raw_path), PASS1_PROMPT)
+        if not raw_out: log("  pass1 no response"); continue
+        p1 = extract_json(raw_out)
+        if not p1: log(f"  pass1 bad json: {raw_out[:150]}"); continue
+        log(f"  Pass 1 ({provider}): pattern={p1.get('pattern')} bias={p1.get('pattern_bias')} "
+            f"trend1h={p1.get('trend_1h')}")
+
+        if not p1.get("pattern") or str(p1.get("pattern")).lower() == "none":
+            log("  no pattern — skip"); continue
+
+        marked_path = f"/tmp/pass2_{ci}.png"
+        render_chart(b4h, b1h, markup=p1,
+                     title=f"XAUUSD MARKED — {cand_time.strftime('%Y-%m-%d %H:%M UTC')}",
+                     out_path=marked_path)
+        log("  Pass 2 → AI (adversarial)...")
+        p2_raw, provider2 = ai_call(img_to_b64(marked_path), PASS2_PROMPT)
+        if not p2_raw: log("  pass2 no response"); continue
+        p2 = extract_json(p2_raw)
+        if not p2: log(f"  pass2 bad json: {p2_raw[:150]}"); continue
+        log(f"  Pass 2 ({provider2}): decision={p2.get('decision')} conf={p2.get('confidence')} "
+            f"pattern={p2.get('pattern')}")
+
+        # Gate on adversarial checks
+        if not p2.get("drawing_correct"):
+            log("  ✗ drawing_correct=false")
+            tg_send_photo(raw_path,   f"Cand {ci+1} P1 RAW")
+            tg_send_photo(marked_path,f"Cand {ci+1} P2 REJECTED: drawing_correct=false")
+            continue
+        if not p2.get("pattern_textbook"):
+            log("  ✗ pattern_textbook=false")
+            tg_send_photo(marked_path, f"Cand {ci+1} P2 REJECTED: not textbook")
+            continue
+        if p2.get("decision") not in ("BUY", "SELL"):
+            log(f"  ✗ decision={p2.get('decision')}")
+            tg_send_photo(marked_path, f"Cand {ci+1} P2 WAIT")
+            continue
+        if (p2.get("confidence") or 0) < 70:
+            log(f"  ✗ conf {p2.get('confidence')} < 70")
+            tg_send_photo(marked_path, f"Cand {ci+1} P2 conf too low")
+            continue
+
+        news, evt = check_news_blackout(cand_time)
+        if news:
+            log(f"  ✗ news blackout ({evt})")
+            tg_send_photo(marked_path, f"Cand {ci+1} P2 news blackout ({evt})")
+            continue
+
+        decision = p2["decision"]
+        entry = float(p2.get("entry") or 0)
+        sl    = float(p2.get("sl") or 0)
+        tp    = float(p2.get("tp") or 0)
+        pattern = p2.get("pattern") or p1.get("pattern")
+        trend_1h = p1.get("trend_1h", "RANGE")
+
+        ok, reasons, validated = validate_decision(
+            decision, pattern, entry, sl, tp, trend_1h,
+            p1.get("trend_4h", "RANGE"), equity)
+        if not ok:
+            log(f"  ✗ validation: {reasons}")
+            tg_send_photo(marked_path,
+                          f"Cand {ci+1} P2 validation failed: {', '.join(reasons)}")
+            continue
+
+        entry, sl, tp, rr = (validated["entry"], validated["sl"],
+                             validated["tp"], validated["rr"])
+        sizing = validated["sizing"]
+        log(f"  ✓ validated: {decision} E={entry:.2f} SL={sl:.2f} TP={tp:.2f} "
+            f"RR={rr:.2f} mode={sizing['mode']} risk=${sizing['risk_usd']:.2f}")
+
+        # 15m rejection wick
+        ctx_15m = slice_before(bars_15m, cand_time, 48)
+        rej_ok, rej_reason = check_15m_rejection(ctx_15m, decision, entry, sl)
+        log(f"  15m rejection: {rej_ok} ({rej_reason})")
+        if not rej_ok:
+            tg_send_photo(marked_path, f"Cand {ci+1} P2 no 15m rejection wick")
+            continue
+
+        # Simulate
+        layers = build_layers_for_sim(decision, entry, sl, tp, sizing)
+        fut = slice_after(bars_15m, cand_time, 300)
+        if not fut:
+            log("  no future bars"); continue
+        states = simulate_trade(fut, decision, layers, sl)
+        pnl = compute_pnl(decision, states)
+        new_equity = equity + pnl
+        wins   = sum(1 for s in states if s["exit_type"] == "TP")
+        losses = sum(1 for s in states if s["exit_type"] == "SL")
+        log(f"  Sim: pnl={pnl:+.2f} equity {equity:.2f} → {new_equity:.2f} "
+            f"(TP={wins} SL={losses})")
+
+        trade_path = f"/tmp/trade_{ci}.png"
+        trade_info = {"entry": entry, "sl": sl, "tp": tp}
+        render_chart(b4h, b1h, markup=p1, trade=trade_info,
+                     title=(f"TRADE {decision} {pattern} | E={entry:.2f} SL={sl:.2f} "
+                            f"TP={tp:.2f} | PnL {pnl:+.2f}"),
+                     out_path=trade_path)
+
+        tg_send_photo(raw_path,
+                      f"Cand {ci+1} P1 RAW — {pattern}")
+        tg_send_photo(marked_path,
+                      f"Cand {ci+1} P2 {provider2} — {decision} conf={p2.get('confidence')} RR={rr:.2f}")
+        tg_send_photo(trade_path,
+                      f"Cand {ci+1} TRADE {decision} @{entry:.2f} SL{sl:.2f} TP{tp:.2f} → PnL {pnl:+.2f}")
+
+        results.append({
+            "cand": ci + 1, "time": cand_time.isoformat(),
+            "decision": decision, "pattern": pattern,
+            "entry": entry, "sl": sl, "tp": tp, "rr": rr,
+            "confidence": p2.get("confidence"),
+            "mode": sizing["mode"], "risk_usd": sizing["risk_usd"],
+            "pnl": pnl, "equity_after": new_equity,
+            "wins": wins, "losses": losses,
+            "layers": [{"oz": s["oz"], "entry": s["entry"], "tp": s["tp"],
+                        "exit": s["exit_price"], "exit_type": s["exit_type"]}
+                       for s in states],
+        })
+        equity = new_equity
+        time.sleep(1.5)
+
+    # Final report
+    log("\n=== FINAL REPORT ===")
+    lines = ["*King GBM v10 — Test Run*",
+             f"Start: ${START_EQUITY:.2f}  →  End: ${equity:.2f}",
+             f"Trades: {len(results)}"]
+    if results:
+        for r in results:
+            lines.append(
+                f"#{r['cand']} {r['time'][:16]} | {r['decision']} {r['pattern']} | "
+                f"E{r['entry']:.2f} SL{r['sl']:.2f} TP{r['tp']:.2f} | "
+                f"RR{r['rr']:.2f} | {r['mode']} | PnL {r['pnl']:+.2f} | ${r['equity_after']:.2f}")
+        total_pnl = sum(r["pnl"] for r in results)
+        lines.append(f"*Total PnL: {total_pnl:+.2f}*")
+    else:
+        lines.append("No setups validated this run.")
+    report = "\n".join(lines)
+    log(report)
+    tg_send_msg(report)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        log(f"FATAL: {e}")
+        log(traceback.format_exc())
+        tg_send_msg(f"v10 fatal: {e}")
+        sys.exit(1)

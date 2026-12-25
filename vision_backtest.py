@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-King GBM Gold Scalper Bot — v10.3
-- Gate TradFi fetch (kline_type + end_time)
-- SNR-touch candidate selection (not random timestamps)
-- AI-first two-pass pipeline: RAW → AI pattern/lines → DRAW → adversarial audit → TRADE
+King GBM Gold Scalper Bot — v10.4
+- Paginated 4H/1H/15M for 90-day coverage (fixes insufficient context)
+- Candidates = 2nd/3rd SNR touches (pattern formation moments)
+- Pass 1 prompt allows developing patterns with pattern_confidence
+- Sends Pass 1 raw chart to Telegram for every candidate
 - Gemini first, Groq fallback
-- Real NFP/FOMC news blackout
-- Adaptive sizing ($10 low mode 2oz→1oz, $50+ 3/3/5 layers)
 """
 import os, sys, json, time, io, re, base64, traceback
 from datetime import datetime, timezone, timedelta
@@ -36,14 +35,17 @@ GROQ_MODELS = [
 GROQ_MODELS = [m for m in GROQ_MODELS if m]
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash"]
 
-START_EQUITY   = 10.0
-SPREAD         = 0.27
-MAX_CANDIDATES = 15
-SAMPLE_DAYS    = 30
-PIP            = 0.10
-MIN_SL_PIPS    = 15.0
-NEWS_HALF_S    = 1800
-MAX_HOLD_BARS  = 300
+START_EQUITY      = 10.0
+SPREAD            = 0.27
+MAX_CANDIDATES    = 8
+SAMPLE_DAYS       = 90
+PIP               = 0.10
+MIN_SL_PIPS       = 15.0
+NEWS_HALF_S       = 1800
+MAX_HOLD_BARS     = 300
+TOUCH_TOL_USD     = 1.5   # 15 pips
+TOUCH_SPACING_H   = 4     # dedup touches within 4h
+MIN_PAT_CONF_P1   = 50    # Pass 1 accept threshold
 
 NFP_DATES = ["2024-09-06","2024-10-04","2024-11-01","2024-12-06",
              "2025-01-03","2025-02-07","2025-03-07","2025-04-04",
@@ -71,8 +73,7 @@ def _parse_gate_rows(rows):
                 l  = row.get("l") or row.get("low")
                 c  = row.get("c") or row.get("close")
             t_int = int(float(t))
-            if t_int > 1e10:
-                t_int = t_int // 1000
+            if t_int > 1e10: t_int = t_int // 1000
             dt = datetime.fromtimestamp(t_int, tz=timezone.utc)
             out.append({"time": dt, "open": float(o), "high": float(h),
                         "low": float(l), "close": float(c)})
@@ -99,19 +100,15 @@ def fetch_klines_paginated(interval, start_ts, end_ts, max_bars=4000):
         try:
             batch = fetch_klines(interval, limit=500, end_time=end_time)
         except Exception as e:
-            log(f"  paginate err: {e}")
-            break
-        if not batch:
-            break
+            log(f"  paginate err: {e}"); break
+        if not batch: break
         all_bars = batch + all_bars
         oldest = int(batch[0]["time"].timestamp())
-        if oldest <= start_ts:
-            break
+        if oldest <= start_ts: break
         end_time = oldest - 1
         time.sleep(0.1)
     seen = {}
-    for b in all_bars:
-        seen[b["time"]] = b
+    for b in all_bars: seen[b["time"]] = b
     return sorted(seen.values(), key=lambda b: b["time"])[-max_bars:]
 
 # ---------------- CHART ----------------
@@ -239,15 +236,11 @@ def _probe_groq():
             r = requests.post("https://api.groq.com/openai/v1/chat/completions",
                               headers={"Authorization": f"Bearer {GROQ_API_KEY}",
                                        "Content-Type": "application/json"},
-                              json={"model": m,
-                                    "messages": [{"role": "user", "content": "Reply OK"}],
+                              json={"model": m, "messages": [{"role": "user", "content": "Reply OK"}],
                                     "max_tokens": 5}, timeout=30)
             if r.status_code == 200:
-                WORKING_GROQ = m
-                log(f"✅ Groq model: {m}")
-                return
-            else:
-                log(f"❌ Groq probe {m}: HTTP {r.status_code}")
+                WORKING_GROQ = m; log(f"✅ Groq model: {m}"); return
+            log(f"❌ Groq probe {m}: HTTP {r.status_code}")
         except Exception as e:
             log(f"❌ Groq probe {m}: {e}")
 
@@ -257,68 +250,54 @@ def _probe_gemini():
     for m in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
         try:
-            r = requests.post(url, json={"contents": [{"parts": [{"text": "Reply OK"}]}]},
-                              timeout=30)
+            r = requests.post(url, json={"contents": [{"parts": [{"text": "Reply OK"}]}]}, timeout=30)
             if r.status_code == 200:
-                WORKING_GEMINI = m
-                log(f"✅ Gemini model: {m}")
-                return
-            else:
-                log(f"❌ Gemini probe {m}: HTTP {r.status_code}")
+                WORKING_GEMINI = m; log(f"✅ Gemini model: {m}"); return
+            log(f"❌ Gemini probe {m}: HTTP {r.status_code}")
         except Exception as e:
             log(f"❌ Gemini probe {m}: {e}")
 
 def call_gemini(image_b64, text, max_retries=3):
-    if not GEMINI_API_KEY or not WORKING_GEMINI: raise RuntimeError("no working Gemini")
+    if not GEMINI_API_KEY or not WORKING_GEMINI: raise RuntimeError("no Gemini")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{WORKING_GEMINI}:generateContent?key={GEMINI_API_KEY}"
-    payload = {
-        "contents": [{"parts": [
-            {"text": text},
-            {"inline_data": {"mime_type": "image/png", "data": image_b64}}
-        ]}],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.05}
-    }
-    last_err = None
-    for attempt in range(max_retries):
+    payload = {"contents": [{"parts": [{"text": text},
+              {"inline_data": {"mime_type": "image/png", "data": image_b64}}]}],
+              "generationConfig": {"responseMimeType": "application/json", "temperature": 0.05}}
+    last = None
+    for a in range(max_retries):
         try:
             r = requests.post(url, json=payload, timeout=90)
             if r.status_code == 429:
-                wait = 5 * (2 ** attempt)
-                log(f"  Gemini 429, sleep {wait}s"); time.sleep(wait); continue
+                time.sleep(5 * (2 ** a)); continue
             r.raise_for_status()
             return r.json()["candidates"][0]["content"]["parts"][0]["text"]
         except Exception as e:
-            last_err = e; time.sleep(2)
-    raise RuntimeError(f"Gemini failed: {last_err}")
+            last = e; time.sleep(2)
+    raise RuntimeError(f"Gemini failed: {last}")
 
 def call_groq(image_b64, text, max_retries=3):
-    if not GROQ_API_KEY or not WORKING_GROQ: raise RuntimeError("no working Groq")
+    if not GROQ_API_KEY or not WORKING_GROQ: raise RuntimeError("no Groq")
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-    payload = {
-        "model": WORKING_GROQ,
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": text},
-            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}}
-        ]}],
-        "temperature": 0.05, "max_tokens": 2000,
-        "response_format": {"type": "json_object"},
-    }
-    last_err = None
-    for attempt in range(max_retries):
+    payload = {"model": WORKING_GROQ,
+               "messages": [{"role": "user", "content": [
+                   {"type": "text", "text": text},
+                   {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}}]}],
+               "temperature": 0.05, "max_tokens": 2000,
+               "response_format": {"type": "json_object"}}
+    last = None
+    for a in range(max_retries):
         try:
             r = requests.post(url, headers=headers, json=payload, timeout=90)
             if r.status_code == 429:
-                wait = 4 * (2 ** attempt)
-                log(f"  Groq 429, sleep {wait}s"); time.sleep(wait); continue
+                time.sleep(4 * (2 ** a)); continue
             r.raise_for_status()
             return r.json()["choices"][0]["message"]["content"]
         except Exception as e:
-            last_err = e; time.sleep(2)
-    raise RuntimeError(f"Groq failed: {last_err}")
+            last = e; time.sleep(2)
+    raise RuntimeError(f"Groq failed: {last}")
 
 def ai_call(image_b64, text):
-    # Gemini first (more reliable in earlier runs), Groq fallback
     if WORKING_GEMINI:
         try:
             out = call_gemini(image_b64, text)
@@ -351,29 +330,37 @@ PASS1_PROMPT = """You are King, a professional XAUUSD scalper teacher.
 
 Chart: TOP panel = 4H, BOTTOM panel = 1H. X axis = time (UTC). Y axis = price (USD/oz).
 
-Read RAW price action only. Identify structure, textbook pattern, key SNR zones,
-and trendlines with EXACT endpoints.
+Read RAW price action only. Identify structure, any recognizable class pattern,
+key SNR zones, and trendlines with EXACT endpoints.
 
 Rules:
-- Only name a pattern if it is TEXTBOOK (clear swing points, clean geometry).
+- Patterns to consider: Double Top/Bottom, Triple Top/Bottom, Head & Shoulders,
+  Inverse Head & Shoulders, Ascending/Descending/Symmetrical Triangle,
+  Channel Up/Down, Rising/Falling Wedge, Rectangle, Flag, Pennant.
+- Name the BEST pattern you see even if developing (not fully perfect).
+- Give pattern_confidence 0-100:
+    80+ = textbook (clean swing points, clear geometry)
+    50-79 = developing (structure resembles pattern)
+    <50 = unclear
+- Only return "none" if the chart truly has no recognizable pattern structure.
 - Trendline endpoints MUST be at real swing points visible in the data.
-- SNR zones: 2+ rejection touches. Give lo/hi around the zone.
-- If nothing textbook, set pattern to "none".
+- SNR zones: at least 2 rejection touches. Give lo/hi around the zone.
 
 Return STRICT JSON only:
 {
-  "pattern": "none or pattern name",
+  "pattern": "name or none",
+  "pattern_confidence": 0,
   "pattern_bias": "BUY or SELL or NONE",
   "trend_4h": "UP or DOWN or RANGE",
   "trend_1h": "UP or DOWN or RANGE",
   "trendlines": [
     {"label": "descending resistance", "panel": "4h",
-     "p1": {"t": "2024-01-01T00:00:00Z", "p": 2050.0},
-     "p2": {"t": "2024-01-15T00:00:00Z", "p": 2030.0}}
+     "p1": {"t": "2026-11-25T00:00:00Z", "p": 3680.0},
+     "p2": {"t": "2026-12-01T00:00:00Z", "p": 3660.0}}
   ],
   "snr": [
-    {"type": "resistance", "price_lo": 2045.0, "price_hi": 2050.0,
-     "t_from": "2024-01-05T00:00:00Z", "t_to": "2024-01-20T00:00:00Z",
+    {"type": "resistance", "price_lo": 3675.0, "price_hi": 3685.0,
+     "t_from": "2026-11-25T00:00:00Z", "t_to": "2026-12-10T00:00:00Z",
      "panel": "4h"}
   ],
   "notes": "short"
@@ -481,26 +468,20 @@ def compute_sizing(equity, sl_dist_usd):
     max_risk_frac = 0.40 if low_mode else 0.20
     max_risk_usd = equity * max_risk_frac
     loss_per_oz = sl_dist_usd + SPREAD
-
     def _low_fallback():
         for oz in (2.0, 1.0):
             if oz * loss_per_oz <= max_risk_usd:
-                return {"mode": "low",
-                        "layers": [{"oz": oz}],
-                        "sl_dist": sl_dist_usd,
-                        "risk_usd": oz * loss_per_oz,
+                return {"mode": "low", "layers": [{"oz": oz}],
+                        "sl_dist": sl_dist_usd, "risk_usd": oz * loss_per_oz,
                         "max_risk_frac": max_risk_frac}
         return None
-
     if low_mode:
         return _low_fallback()
-
     for combo in ([3, 3, 5], [3, 3, 3]):
         if sum(combo) * loss_per_oz <= max_risk_usd:
             return {"mode": "high",
                     "layers": [{"oz": float(oz), "level": f"L{i+1}"} for i, oz in enumerate(combo)],
-                    "sl_dist": sl_dist_usd,
-                    "risk_usd": sum(combo) * loss_per_oz,
+                    "sl_dist": sl_dist_usd, "risk_usd": sum(combo) * loss_per_oz,
                     "max_risk_frac": max_risk_frac}
     return _low_fallback()
 
@@ -522,13 +503,11 @@ def validate_decision(decision, pattern, entry, sl, tp, trend_1h, trend_4h, equi
         return False, [f"rr_too_low:{rr:.2f}"], None
     if rr > 3.0:
         tp = entry + 3.0 * sl_dist if decision == "BUY" else entry - 3.0 * sl_dist
-        rr = 3.0
-        reasons.append("rr_trimmed_to_3R")
+        rr = 3.0; reasons.append("rr_trimmed_to_3R")
     sizing = compute_sizing(equity, sl_dist)
     if sizing is None:
         return False, ["lockout_even_1oz_over_cap"], None
-    return True, reasons, {"sizing": sizing, "entry": entry, "sl": sl,
-                           "tp": tp, "rr": rr}
+    return True, reasons, {"sizing": sizing, "entry": entry, "sl": sl, "tp": tp, "rr": rr}
 
 # ---------------- SIM ----------------
 def build_layers_for_sim(direction, entry, sl, tp, sizing):
@@ -536,11 +515,9 @@ def build_layers_for_sim(direction, entry, sl, tp, sizing):
         return [{"oz": l["oz"], "entry": entry, "tp": tp} for l in sizing["layers"]]
     sl_dist = abs(entry - sl)
     if direction == "BUY":
-        l2_entry = entry - 0.35 * sl_dist
-        l3_entry = entry - 0.70 * sl_dist
+        l2_entry = entry - 0.35 * sl_dist; l3_entry = entry - 0.70 * sl_dist
     else:
-        l2_entry = entry + 0.35 * sl_dist
-        l3_entry = entry + 0.70 * sl_dist
+        l2_entry = entry + 0.35 * sl_dist; l3_entry = entry + 0.70 * sl_dist
     ls = sizing["layers"]
     return [
         {"oz": ls[0]["oz"], "entry": entry,   "tp": tp},
@@ -551,8 +528,7 @@ def build_layers_for_sim(direction, entry, sl, tp, sizing):
 def simulate_trade(future_bars, direction, layers, sl):
     states = [{"oz": l["oz"], "entry": l["entry"], "tp": l["tp"],
                "active": (i == 0), "closed": False,
-               "exit_price": None, "exit_type": None,
-               "activated": (i == 0)}
+               "exit_price": None, "exit_type": None, "activated": (i == 0)}
               for i, l in enumerate(layers)]
     any_tp_hit = False
     for bar in future_bars:
@@ -560,36 +536,30 @@ def simulate_trade(future_bars, direction, layers, sl):
         if sl_hit:
             for s in states:
                 if s["active"] and not s["closed"]:
-                    s["closed"] = True
-                    s["exit_price"] = sl; s["exit_type"] = "SL"
+                    s["closed"] = True; s["exit_price"] = sl; s["exit_type"] = "SL"
             break
         for s in states:
             if s["active"] and not s["closed"]:
                 hit = (bar["high"] >= s["tp"]) if direction == "BUY" else (bar["low"] <= s["tp"])
                 if hit:
-                    s["closed"] = True
-                    s["exit_price"] = s["tp"]; s["exit_type"] = "TP"
+                    s["closed"] = True; s["exit_price"] = s["tp"]; s["exit_type"] = "TP"
                     any_tp_hit = True
         if not any_tp_hit:
             for s in states:
                 if not s["active"] and not s["closed"]:
                     if bar["low"] <= s["entry"] <= bar["high"]:
-                        s["active"] = True
-                        s["activated"] = True
-        if all(s["closed"] for s in states):
-            break
+                        s["active"] = True; s["activated"] = True
+        if all(s["closed"] for s in states): break
     last_close = future_bars[-1]["close"] if future_bars else None
     for s in states:
         if not s["closed"] and s["activated"] and last_close is not None:
-            s["closed"] = True
-            s["exit_price"] = last_close; s["exit_type"] = "TIMEOUT"
+            s["closed"] = True; s["exit_price"] = last_close; s["exit_type"] = "TIMEOUT"
     return states
 
 def compute_pnl(direction, states):
     pnl = 0.0
     for s in states:
-        if not s.get("activated") or s["exit_price"] is None:
-            continue
+        if not s.get("activated") or s["exit_price"] is None: continue
         gross = (s["exit_price"] - s["entry"]) * s["oz"] if direction == "BUY" \
                 else (s["entry"] - s["exit_price"]) * s["oz"]
         pnl += gross - s["oz"] * SPREAD
@@ -618,9 +588,10 @@ def tg_send_msg(text):
     except Exception as e:
         log(f"  TG msg err: {e}")
 
-# ---------------- CANDIDATES (SNR-touch based) ----------------
+# ---------------- CANDIDATES (2nd+ SNR touches) ----------------
 def pick_candidates(bars_1h, bars_15m, n):
-    """Pick candidate timestamps where 15m price touches a recent 1H swing level."""
+    """Pick candidate times where 15m price makes a 2nd/3rd touch on a 1H SNR level
+    (double/triple top or bottom formation moments)."""
     if len(bars_1h) < 60 or len(bars_15m) < 200:
         return []
 
@@ -642,32 +613,35 @@ def pick_candidates(bars_1h, bars_15m, n):
         found = False
         for c in clusters:
             if c["type"] == ptype and abs(c["price"] - price) / price < 0.005:
-                c["touches"] += 1
-                found = True
-                break
+                c["touches"] += 1; found = True; break
         if not found:
             clusters.append({"type": ptype, "price": price, "touches": 1})
     snr = [c for c in clusters if c["touches"] >= 2]
     if not snr:
-        # fallback: recent major swings (single touch allowed)
         snr = [{"price": p[1], "type": p[0], "touches": 1} for p in recent[-20:]]
 
-    # 15m bars where price touches any SNR level (within $1.50 ~ 15 pips)
-    cand = []
-    for b in bars_15m:
-        if b["time"] < cutoff: continue
-        for lvl in snr:
-            if abs(b["high"] - lvl["price"]) <= 1.5 or abs(b["low"] - lvl["price"]) <= 1.5:
-                cand.append(b["time"])
-                break
+    # Per-level 15m touches, deduped within 4h
+    candidates = []
+    for lvl in snr:
+        touches = []
+        for b in bars_15m:
+            if b["time"] < cutoff: continue
+            if abs(b["high"] - lvl["price"]) <= TOUCH_TOL_USD or abs(b["low"] - lvl["price"]) <= TOUCH_TOL_USD:
+                if not touches or (b["time"] - touches[-1]).total_seconds() >= TOUCH_SPACING_H * 3600:
+                    touches.append(b["time"])
+        # Take 2nd, 3rd, 4th touches (pattern formation moments)
+        for i in range(1, min(len(touches), 4)):
+            candidates.append({"time": touches[i], "level": lvl["price"],
+                               "type": lvl["type"], "touch_n": i + 1})
 
-    # Dedupe within 4 hours
+    # Sort by time, dedupe across levels within 6h, take first n
+    candidates.sort(key=lambda x: x["time"])
     dedup = []
-    for ts in cand:
-        if not dedup or (ts - dedup[-1]).total_seconds() >= 4 * 3600:
-            dedup.append(ts)
+    for c in candidates:
+        if not dedup or (c["time"] - dedup[-1]["time"]).total_seconds() >= 6 * 3600:
+            dedup.append(c)
 
-    log(f"  SNR levels: {len(snr)} | 15m touches: {len(cand)} | dedup: {len(dedup)}")
+    log(f"  SNR levels: {len(snr)} | 2nd+ candidates: {len(candidates)} | dedup: {len(dedup)}")
     return dedup[:n]
 
 def slice_before(bars, end_time, count):
@@ -680,7 +654,7 @@ def slice_after(bars, after_time, count):
 
 # ---------------- MAIN ----------------
 def main():
-    log("=== King GBM v10.3 ===")
+    log("=== King GBM v10.4 ===")
     log(f"Start equity: ${START_EQUITY}")
 
     if not GROQ_API_KEY and not GEMINI_API_KEY:
@@ -688,49 +662,70 @@ def main():
     _probe_groq()
     _probe_gemini()
     if not WORKING_GROQ and not WORKING_GEMINI:
-        log("FATAL: no working AI model"); tg_send_msg("v10.3: no working AI model"); return
+        log("FATAL: no working AI model"); tg_send_msg("v10.4: no working AI model"); return
 
-    log("Fetching 4H...")
-    bars_4h = fetch_klines("4h", limit=200);   log(f"  {len(bars_4h)} bars")
-    log("Fetching 1H...")
-    bars_1h = fetch_klines("1h", limit=500);   log(f"  {len(bars_1h)} bars")
-    log("Fetching 15M (paginated)...")
     now_ts = int(datetime.now(timezone.utc).timestamp())
     start_ts = now_ts - SAMPLE_DAYS * 86400
-    bars_15m = fetch_klines_paginated("15m", start_ts, now_ts, max_bars=4000)
+
+    log(f"Fetching 4H paginated ({SAMPLE_DAYS}d)...")
+    bars_4h = fetch_klines_paginated("4h", start_ts, now_ts, max_bars=800)
+    log(f"  {len(bars_4h)} bars "
+        f"({bars_4h[0]['time'] if bars_4h else '?'} → {bars_4h[-1]['time'] if bars_4h else '?'})")
+
+    log(f"Fetching 1H paginated ({SAMPLE_DAYS}d)...")
+    bars_1h = fetch_klines_paginated("1h", start_ts, now_ts, max_bars=2400)
+    log(f"  {len(bars_1h)} bars "
+        f"({bars_1h[0]['time'] if bars_1h else '?'} → {bars_1h[-1]['time'] if bars_1h else '?'})")
+
+    log(f"Fetching 15M paginated ({SAMPLE_DAYS}d)...")
+    bars_15m = fetch_klines_paginated("15m", start_ts, now_ts, max_bars=8000)
     log(f"  {len(bars_15m)} bars "
         f"({bars_15m[0]['time'] if bars_15m else '?'} → {bars_15m[-1]['time'] if bars_15m else '?'})")
 
     if not bars_4h or not bars_1h or not bars_15m:
-        log("Insufficient data"); tg_send_msg("v10.3: insufficient data"); return
+        log("Insufficient data"); tg_send_msg("v10.4: insufficient data"); return
 
-    candidates = pick_candidates(bars_1h, bars_15m, MAX_CANDIDATES)
-    log(f"Candidates: {len(candidates)}")
+    cands = pick_candidates(bars_1h, bars_15m, MAX_CANDIDATES)
+    log(f"Candidates: {len(cands)}")
+    if not cands:
+        tg_send_msg("v10.4: no candidates found"); return
 
     equity = START_EQUITY
     results = []
 
-    for ci, cand_time in enumerate(candidates):
-        log(f"\n--- Candidate {ci+1}/{len(candidates)} @ {cand_time} ---")
+    for ci, cand in enumerate(cands):
+        cand_time = cand["time"]
+        log(f"\n--- Candidate {ci+1}/{len(cands)} @ {cand_time} "
+            f"(level {cand['type']} {cand['level']:.2f}, touch #{cand['touch_n']}) ---")
         b4h = slice_before(bars_4h, cand_time, 60)
         b1h = slice_before(bars_1h, cand_time, 80)
         if len(b4h) < 20 or len(b1h) < 20:
-            log("  insufficient context"); continue
+            log(f"  insufficient context (4h={len(b4h)} 1h={len(b1h)})"); continue
 
         raw_path = f"/tmp/pass1_{ci}.png"
         render_chart(b4h, b1h, markup=None,
-                     title=f"XAUUSD RAW — {cand_time.strftime('%Y-%m-%d %H:%M UTC')}",
+                     title=(f"XAUUSD RAW — {cand_time.strftime('%Y-%m-%d %H:%M UTC')} "
+                            f"| {cand['type']} {cand['level']:.2f} touch #{cand['touch_n']}"),
                      out_path=raw_path)
         log("  Pass 1 → AI...")
         raw_out, provider = ai_call(img_to_b64(raw_path), PASS1_PROMPT)
         if not raw_out: log("  pass1 no response"); continue
         p1 = extract_json(raw_out)
         if not p1: log(f"  pass1 bad json: {raw_out[:150]}"); continue
-        log(f"  Pass 1 ({provider}): pattern={p1.get('pattern')} bias={p1.get('pattern_bias')} "
-            f"trend1h={p1.get('trend_1h')} trend4h={p1.get('trend_4h')}")
+        pat1 = p1.get("pattern", "none")
+        pat_conf = p1.get("pattern_confidence", 0)
+        log(f"  Pass 1 ({provider}): pattern={pat1} conf={pat_conf} bias={p1.get('pattern_bias')} "
+            f"t1h={p1.get('trend_1h')} t4h={p1.get('trend_4h')}")
 
-        if not p1.get("pattern") or str(p1.get("pattern")).lower() == "none":
-            log("  no pattern — skip"); continue
+        # ALWAYS send Pass 1 raw chart to Telegram so user sees what AI saw
+        tg_send_photo(raw_path,
+                      f"#{ci+1} P1 RAW @ {cand_time.strftime('%m-%d %H:%M')} "
+                      f"{cand['type']} {cand['level']:.2f} touch#{cand['touch_n']}\n"
+                      f"AI: {pat1} conf={pat_conf} bias={p1.get('pattern_bias')}")
+
+        if not pat1 or str(pat1).lower() == "none" or (pat_conf or 0) < MIN_PAT_CONF_P1:
+            log(f"  pattern={pat1} conf={pat_conf} < {MIN_PAT_CONF_P1} — skip")
+            continue
 
         marked_path = f"/tmp/pass2_{ci}.png"
         render_chart(b4h, b1h, markup=p1,
@@ -747,33 +742,32 @@ def main():
 
         if not p2.get("drawing_correct"):
             log("  ✗ drawing_correct=false")
-            tg_send_photo(raw_path,    f"Cand {ci+1} P1 RAW — {p1.get('pattern')}")
-            tg_send_photo(marked_path, f"Cand {ci+1} P2 REJECTED: drawing_correct=false")
+            tg_send_photo(marked_path, f"#{ci+1} P2 REJECTED: drawing_correct=false")
             continue
         if not p2.get("pattern_textbook"):
             log("  ✗ pattern_textbook=false")
-            tg_send_photo(marked_path, f"Cand {ci+1} P2 REJECTED: not textbook")
+            tg_send_photo(marked_path, f"#{ci+1} P2 REJECTED: not textbook")
             continue
         if p2.get("decision") not in ("BUY", "SELL"):
             log(f"  ✗ decision={p2.get('decision')}")
-            tg_send_photo(marked_path, f"Cand {ci+1} P2 WAIT")
+            tg_send_photo(marked_path, f"#{ci+1} P2 WAIT")
             continue
         if (p2.get("confidence") or 0) < 70:
             log(f"  ✗ conf {p2.get('confidence')} < 70")
-            tg_send_photo(marked_path, f"Cand {ci+1} P2 conf too low")
+            tg_send_photo(marked_path, f"#{ci+1} P2 conf too low")
             continue
 
         news, evt = check_news_blackout(cand_time)
         if news:
             log(f"  ✗ news blackout ({evt})")
-            tg_send_photo(marked_path, f"Cand {ci+1} P2 news blackout ({evt})")
+            tg_send_photo(marked_path, f"#{ci+1} P2 news blackout ({evt})")
             continue
 
         decision = p2["decision"]
         entry = float(p2.get("entry") or 0)
         sl    = float(p2.get("sl") or 0)
         tp    = float(p2.get("tp") or 0)
-        pattern = p2.get("pattern") or p1.get("pattern")
+        pattern = p2.get("pattern") or pat1
         trend_1h = p1.get("trend_1h", "RANGE")
 
         ok, reasons, validated = validate_decision(
@@ -781,8 +775,7 @@ def main():
             p1.get("trend_4h", "RANGE"), equity)
         if not ok:
             log(f"  ✗ validation: {reasons}")
-            tg_send_photo(marked_path,
-                          f"Cand {ci+1} P2 validation failed: {', '.join(reasons)}")
+            tg_send_photo(marked_path, f"#{ci+1} P2 validation failed: {', '.join(reasons)}")
             continue
 
         entry, sl, tp, rr = (validated["entry"], validated["sl"],
@@ -795,7 +788,7 @@ def main():
         rej_ok, rej_reason = check_15m_rejection(ctx_15m, decision, entry, sl)
         log(f"  15m rejection: {rej_ok} ({rej_reason})")
         if not rej_ok:
-            tg_send_photo(marked_path, f"Cand {ci+1} P2 no 15m rejection wick")
+            tg_send_photo(marked_path, f"#{ci+1} P2 no 15m rejection wick")
             continue
 
         layers = build_layers_for_sim(decision, entry, sl, tp, sizing)
@@ -816,9 +809,8 @@ def main():
                             f"TP={tp:.2f} | PnL {pnl:+.2f}"),
                      out_path=trade_path)
 
-        tg_send_photo(raw_path,    f"Cand {ci+1} P1 RAW — {pattern}")
-        tg_send_photo(marked_path, f"Cand {ci+1} P2 {provider2} — {decision} conf={p2.get('confidence')} RR={rr:.2f}")
-        tg_send_photo(trade_path,  f"Cand {ci+1} TRADE {decision} @{entry:.2f} SL{sl:.2f} TP{tp:.2f} → PnL {pnl:+.2f}")
+        tg_send_photo(marked_path, f"#{ci+1} P2 {provider2} — {decision} conf={p2.get('confidence')} RR={rr:.2f}")
+        tg_send_photo(trade_path,  f"#{ci+1} TRADE {decision} @{entry:.2f} SL{sl:.2f} TP{tp:.2f} → PnL {pnl:+.2f}")
 
         results.append({
             "cand": ci + 1, "time": cand_time.isoformat(),
@@ -833,7 +825,7 @@ def main():
         time.sleep(1.5)
 
     log("\n=== FINAL REPORT ===")
-    lines = ["*King GBM v10.3 — Test Run*",
+    lines = ["*King GBM v10.4 — Test Run*",
              f"Start: ${START_EQUITY:.2f}  →  End: ${equity:.2f}",
              f"Trades: {len(results)}"]
     if results:
@@ -855,5 +847,5 @@ if __name__ == "__main__":
     except Exception as e:
         log(f"FATAL: {e}")
         log(traceback.format_exc())
-        tg_send_msg(f"v10.3 fatal: {e}")
+        tg_send_msg(f"v10.4 fatal: {e}")
         sys.exit(1)
